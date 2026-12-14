@@ -9,19 +9,25 @@
 //  - PC는 입력 상황을 실시간으로 보고, 원격 열기/잠그기, 비밀번호 변경,
 //    숫자를 모스부호로 재생시키기를 할 수 있다.
 //  - 가변저항으로 단위 시간(점 길이)을 조절한다.
+//  - 초음파센서로 사람이 다가오고 떠나는 것을 감지하고, 금고가 열린 채
+//    사람이 없으면 10초 뒤 자동으로 잠근다.
+//  - DHT22로 금고 안 습도를 재서 60% 이상이면 릴레이로 환기 팬(DC 모터)을 켠다.
 //
 //  사용 기법 : PCINT 인터럽트(스위치), Timer2 CTC 인터럽트(부저),
 //              Timer1 PWM(서보, Servo 라이브러리), ADC(가변저항, 조도센서),
+//              펄스 폭 측정(초음파 pulseIn), 단선 통신(DHT22),
 //              UART(PC 통신, 수신 인터럽트), EEPROM(비밀번호 저장)
 // =============================================================
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
 #include <Servo.h>
 #include <EEPROM.h>
+#include <DHT.h>
 #include "protocol.h"
 
 // ===================== 핀 =====================
-const int  LED[8]     = {2, 3, 4, 5, 6, 7, 8, 9};  // Active Low (LOW = 켜짐)
+const byte LED_N      = 4;
+const int  LED[LED_N] = {2, 3, 4, 5};  // Active Low (LOW = 켜짐). 숫자 0~9는 4비트면 충분
 const byte SW_KEY     = (1 << PB2);  // SW1 D10 : 모스 키
 const byte SW_DEL     = (1 << PB3);  // SW2 D11 : 지우기
 const byte SW_SEND    = (1 << PB4);  // SW3 D12 : 숫자 확정 후 PC로 전송
@@ -31,6 +37,10 @@ const int  BUZZER_PIN = A2;          // 수동 부저 (PC2)
 const int  RING_PIN   = A4;          // NeoPixel Data In
 const int  RING_N     = 16;
 const int  SERVO_PIN[2] = {A0, A5};  // SG90 두 개 Signal, 같은 동작 (전원은 외부 5V 어댑터)
+const int  RELAY_PIN  = 6;           // 릴레이 IN (트리거 점퍼 H : HIGH = ON) -> 환기 팬
+const int  DHT_PIN    = 7;           // DHT22 DATA
+const int  ECHO_PIN   = 8;           // HC-SR04 Echo
+const int  TRIG_PIN   = 13;          // HC-SR04 Trig
 
 // ===================== 시간·범위 =====================
 const unsigned long KEY_SETTLE   = 10;   // 키 채터링이 가라앉을 때까지 기다리는 시간
@@ -48,6 +58,22 @@ const int  UNIT_MIN = 50;                // 단위 시간 범위 (ms)
 const int  UNIT_MAX = 400;
 const int  UNIT_REPORT_STEP = 5;         // 이만큼 바뀌어야 EVT_UNIT 전송
 const byte NUM_MAX  = 16;                // 숫자 버퍼 크기
+
+// 초음파 (사람 접근 감지)
+const unsigned long US_INTERVAL   = 100;   // 측정 간격
+const unsigned long US_TIMEOUT_US = 6000;  // pulseIn 제한 (약 1m). loop가 오래 멈추지 않게
+const int  NEAR_CM  = 50;                // 이보다 가까우면 "접근" 쪽
+const int  FAR_CM   = 60;                // 이보다 멀거나 범위 밖이면 "떠남" 쪽 (히스테리시스)
+const byte US_COUNT = 3;                 // 연속 이만큼 같아야 상태를 바꿈
+const unsigned long AUTO_LOCK_MS = 10000;  // 열린 채 사람이 없으면 이 시간 뒤 자동 잠금
+
+// 온습도 + 환기 팬
+const unsigned long DHT_INTERVAL = 3000; // DHT22 읽는 간격 (읽는 동안 약 4ms 인터럽트가 막히므로 더 자주 읽지 않음)
+const int  HUM_ON_X10  = 600;            // 습도 60.0% 이상이면 팬 켬
+const int  HUM_OFF_X10 = 550;            // 55.0% 이하면 끔 (히스테리시스)
+const unsigned long FAN_MIN_HOLD = 5000; // 자동 모드에서 한 번 바뀌면 최소 유지 시간 (릴레이 수명 보호)
+const int  SENSOR_NONE = 0x7FFF;         // 아직 못 읽은 온도·습도
+const unsigned long SENSOR_REPORT_MS = 1000;  // EVT_SENSOR 보내는 간격
 
 // 금고
 const int  LOCK_ANGLE  = 0;              // 잠김 : 걸쇠가 문을 막는 각도
@@ -77,6 +103,7 @@ const uint32_t C_ERR   = Adafruit_NeoPixel::Color(60, 0, 0, 0);   // 오류 : �
 const uint32_t C_SEND  = Adafruit_NeoPixel::Color(0, 0, 0, 60);   // 잠김 : 흰색
 const uint32_t C_UNIT  = Adafruit_NeoPixel::Color(30, 0, 40, 0);  // 속도 막대 : 보라
 const unsigned long UNIT_SHOW_MS = 1000;  // 가변저항을 돌린 뒤 속도 막대를 보여 주는 시간
+const uint32_t C_NEAR  = Adafruit_NeoPixel::Color(0, 40, 40, 0);  // 사람 접근 : 청록
 
 // ===================== ISR과 loop가 함께 쓰는 변수 =====================
 volatile byte sw_prev = 0xFF;            // 이전 PINB
@@ -132,6 +159,21 @@ unsigned long servo_t0 = 0;
 bool beeping = false;
 unsigned long beep_t0 = 0, beep_ms = 0;
 
+// ===================== 초음파 =====================
+int  dist_cm = 0;                // 마지막으로 잰 거리 (0 = 범위 밖)
+bool person_near = false;        // 사람이 가까이 있음
+byte near_cnt = 0, far_cnt = 0;  // 가까움 / 멂이 연속으로 나온 횟수
+unsigned long left_ms = 0;       // 사람이 떠난 시각 (자동 잠금 기준)
+
+// ===================== 온습도 + 환기 팬 =====================
+DHT dht(DHT_PIN, DHT22);
+int  temp_x10 = SENSOR_NONE;     // 온도 x10 (℃, 부호 있음)
+int  hum_x10  = SENSOR_NONE;     // 습도 x10 (%)
+byte fan_mode = FAN_AUTO;        // 0 자동, 1 강제 켬, 2 강제 끔
+bool fan_on = false;
+unsigned long fan_chg_ms = 0;    // 팬이 마지막으로 바뀐 시각
+bool sensor_dirty = false;       // 팬·접근이 바뀜 -> EVT_SENSOR를 바로 보냄
+
 // ===================== 속도 막대 =====================
 bool unit_showing = false;
 unsigned long unit_show_t0 = 0;
@@ -150,7 +192,7 @@ unsigned long rx_last_ms = 0;
 //  LED (Active Low) : led_write(~value)로 부른다
 // =============================================================
 void led_write(byte value) {
-  for (int i = 0; i < 8; i++) digitalWrite(LED[i], (value >> i) & 1);
+  for (byte i = 0; i < LED_N; i++) digitalWrite(LED[i], (value >> i) & 1);
 }
 
 // =============================================================
@@ -241,9 +283,10 @@ void send_input() {
   send_packet(EVT_INPUT, d, 2 + num_len);
 }
 
-// STATUS : [상태, 단위시간 상위, 하위, 출처, 소리, 빛 입력, 금고, 실패 수, 기호 수, 기호 비트, 숫자들...]
+// STATUS : [상태, 단위시간 상위, 하위, 출처, 소리, 빛 입력, 금고, 실패 수,
+//           팬 모드, 팬, 접근, 기호 수, 기호 비트, 숫자들...]
 void send_status() {
-  byte d[10 + NUM_MAX];
+  byte d[13 + NUM_MAX];
   byte state = 0;                          // 0 대기
   if (sym_count > 0) state = 1;            // 1 입력 중
   if (playing) state = 2;                  // 2 재생 중
@@ -255,10 +298,13 @@ void send_status() {
   d[5] = light_enabled ? 1 : 0;
   d[6] = safe_state;
   d[7] = fail_count;
-  d[8] = sym_count;
-  d[9] = sym_bits;
-  for (byte i = 0; i < num_len; i++) d[10 + i] = num_buf[i];
-  send_packet(RSP_STATUS, d, 10 + num_len);
+  d[8] = fan_mode;
+  d[9] = fan_on ? 1 : 0;
+  d[10] = person_near ? 1 : 0;
+  d[11] = sym_count;
+  d[12] = sym_bits;
+  for (byte i = 0; i < num_len; i++) d[13 + i] = num_buf[i];
+  send_packet(RSP_STATUS, d, 13 + num_len);
 }
 
 // EVT_SAFE : [사건, 실패 수, 원인]
@@ -271,6 +317,15 @@ void send_unit() {
   byte d[4] = {(byte)(unit >> 8), (byte)unit, (byte)(pot_value >> 8), (byte)pot_value};
   send_packet(EVT_UNIT, d, 4);
   unit_reported = unit;
+}
+
+// EVT_SENSOR : [거리 cm(2), 온도x10(2), 습도x10(2), 팬, 접근]
+void send_sensor() {
+  byte d[8] = {(byte)(dist_cm >> 8), (byte)dist_cm,
+               (byte)(temp_x10 >> 8), (byte)temp_x10,
+               (byte)(hum_x10 >> 8), (byte)hum_x10,
+               (byte)(fan_on ? 1 : 0), (byte)(person_near ? 1 : 0)};
+  send_packet(EVT_SENSOR, d, 8);
 }
 
 // =============================================================
@@ -388,6 +443,7 @@ void clear_input() {
 void safe_open(byte cause) {
   safe_state = SAFE_OPENED;
   fail_count = 0;
+  left_ms = millis();                 // 자동 잠금 10초는 연 순간부터 센다 (열자마자 잠기지 않게)
   servo_move(OPEN_ANGLE);
   send_safe(SE_OPEN, cause);
   ring_flash(C_OK);
@@ -650,6 +706,104 @@ void unit_show_task() {
 }
 
 // =============================================================
+//  초음파 HC-SR04 : 100ms마다 거리 측정, 사람 접근 / 떠남 판단
+//  거리 = 왕복 시간(us) / 58. 6ms 안에 Echo가 안 오면 0 (범위 밖)
+// =============================================================
+// 아무 입력도 없이 닫혀 있는 대기 상태인가
+bool is_idle() {
+  return safe_state == SAFE_CLOSED && sym_count == 0 && num_len == 0
+         && !playing && !key_pressed && !flashing;
+}
+
+void ultrasonic_task() {
+  static unsigned long t0 = 0;
+  if (millis() - t0 < US_INTERVAL) return;
+  t0 = millis();
+
+  digitalWrite(TRIG_PIN, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG_PIN, HIGH);          // 10us 펄스로 측정 시작
+  delayMicroseconds(10);
+  digitalWrite(TRIG_PIN, LOW);
+  unsigned long t = pulseIn(ECHO_PIN, HIGH, US_TIMEOUT_US);  // 최대 6ms만 기다림
+  dist_cm = t / 58;
+
+  if (dist_cm > 0 && dist_cm < NEAR_CM) {          // 가까움
+    far_cnt = 0;
+    if (near_cnt < US_COUNT) near_cnt++;
+  } else if (dist_cm == 0 || dist_cm > FAR_CM) {   // 멂 또는 범위 밖
+    near_cnt = 0;
+    if (far_cnt < US_COUNT) far_cnt++;
+  } else {                                         // 50~60cm : 지금 상태 유지
+    near_cnt = 0;
+    far_cnt = 0;
+  }
+
+  if (!person_near && near_cnt >= US_COUNT) {      // 접근
+    person_near = true;
+    sensor_dirty = true;
+    send_safe(SE_APPROACH, BY_SENSOR);
+    if (is_idle()) ring_flash(C_NEAR);             // 대기 중이면 링을 청록으로 번쩍
+  } else if (person_near && far_cnt >= US_COUNT) { // 떠남
+    person_near = false;
+    sensor_dirty = true;
+    left_ms = millis();
+    send_safe(SE_LEAVE, BY_SENSOR);
+  }
+}
+
+// 금고가 열린 채 사람이 없으면 10초 뒤 자동 잠금
+void autolock_task() {
+  if (safe_state != SAFE_OPENED || person_near) return;
+  if (millis() - left_ms < AUTO_LOCK_MS) return;
+  clear_input();
+  safe_close(BY_SENSOR);
+}
+
+// =============================================================
+//  DHT22 + 릴레이 : 금고 안 습도가 높으면 환기 팬을 켠다
+// =============================================================
+void dht_task() {
+  static unsigned long t0 = 0;
+  if (millis() - t0 < DHT_INTERVAL) return;
+  t0 = millis();
+
+  float h = dht.readHumidity();          // 여기서 실제로 읽음 (약 4ms 인터럽트 막힘)
+  float c = dht.readTemperature();       // 방금 읽은 값을 돌려줌 (라이브러리가 2초 안 재측정 안 함)
+  if (!isnan(h)) hum_x10  = (int)lround(h * 10);   // 못 읽으면 이전 값 유지
+  if (!isnan(c)) temp_x10 = (int)lround(c * 10);
+}
+
+void fan_set(bool on) {
+  fan_on = on;
+  fan_chg_ms = millis();
+  digitalWrite(RELAY_PIN, on ? HIGH : LOW);
+  sensor_dirty = true;
+}
+
+void fan_task() {
+  bool want = fan_on;
+  if (fan_mode == FAN_FORCE_ON)       want = true;
+  else if (fan_mode == FAN_FORCE_OFF) want = false;
+  else if (hum_x10 == SENSOR_NONE)    want = false;    // 자동인데 습도를 모르면 끔
+  else if (hum_x10 >= HUM_ON_X10)     want = true;
+  else if (hum_x10 <= HUM_OFF_X10)    want = false;    // 55~60% 사이는 지금 상태 유지
+
+  if (want == fan_on) return;
+  if (fan_mode == FAN_AUTO && millis() - fan_chg_ms < FAN_MIN_HOLD) return;  // 자동 : 최소 5초 유지
+  fan_set(want);
+}
+
+// 1초마다, 그리고 팬이나 접근 상태가 바뀌면 바로 EVT_SENSOR
+void sensor_report_task() {
+  static unsigned long t0 = 0;
+  if (!sensor_dirty && millis() - t0 < SENSOR_REPORT_MS) return;
+  t0 = millis();
+  sensor_dirty = false;
+  send_sensor();
+}
+
+// =============================================================
 //  재생 : 점 1단위, 선 3단위, 기호 사이 1단위, 숫자 사이 3단위
 // =============================================================
 void play_begin_symbol() {
@@ -770,6 +924,15 @@ void handle_packet() {
       if (!light_enabled && light_down) light_cancel();   // 빛으로 누르던 중이면 입력 없이 끝냄
       break;
 
+    case SET_FAN:
+      if (rx_len != 1) { send_nak(rx_cmd, ERR_LEN); return; }
+      if (rx_data[0] > 2) { send_nak(rx_cmd, ERR_RANGE); return; }
+      send_ack(rx_cmd);
+      fan_mode = rx_data[0];
+      sensor_dirty = true;
+      fan_task();                           // 강제 켬/끔은 바로 반영
+      break;
+
     case CLEAR:
       if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
       send_ack(rx_cmd);
@@ -855,7 +1018,7 @@ void setup() {
   // NeoPixel show()가 약 0.64ms 동안 인터럽트를 막으므로 여유 있는 9600bps 사용
   Serial.begin(9600, SERIAL_8O2);
 
-  for (int i = 0; i < 8; i++) pinMode(LED[i], OUTPUT);
+  for (byte i = 0; i < LED_N; i++) pinMode(LED[i], OUTPUT);
   led_write(~0);
 
   // 스위치 : 입력 + 내부 풀업
@@ -867,6 +1030,17 @@ void setup() {
   // PCINT0 그룹 (PORTB)에서 PB2~PB4 감시
   PCMSK0 |= (1 << PCINT2) | (1 << PCINT3) | (1 << PCINT4);
   PCICR  |= (1 << PCIE0);
+
+  // 릴레이 : OFF 값을 먼저 쓰고 출력으로 (켜지는 순간 딸깍 방지)
+  digitalWrite(RELAY_PIN, LOW);
+  pinMode(RELAY_PIN, OUTPUT);
+
+  // 초음파
+  digitalWrite(TRIG_PIN, LOW);
+  pinMode(TRIG_PIN, OUTPUT);
+  pinMode(ECHO_PIN, INPUT);
+
+  dht.begin();
 
   buzzer_init();
   password_load();
@@ -900,4 +1074,9 @@ void loop() {
   beep_task();           // 알림음 끄기
   servo_task();          // 서보 신호 끊기
   lockout_task();        // 입력 잠금 깜빡임, 30초 뒤 풀기
+  ultrasonic_task();     // 초음파 -> 사람 접근 / 떠남
+  autolock_task();       // 열린 채 사람 없으면 자동 잠금
+  dht_task();            // 온습도 (3초마다)
+  fan_task();            // 습도 -> 환기 팬 릴레이
+  sensor_report_task();  // EVT_SENSOR
 }

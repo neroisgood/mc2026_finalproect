@@ -4,6 +4,7 @@
   - 원격 열기/잠그기, 비밀번호 변경
   - 숫자를 보내 보드에서 모스부호로 재생
   - 단위 시간, 소리, 버퍼 지우기, 상태 조회
+  - 초음파 거리·사람 접근, 온도·습도, 환기 팬 상태 표시와 팬 모드 설정
   - 직접 HEX 패킷을 보내 오류 처리 시험
 
 실행 : pip install pyserial  ->  python morse_pc.py
@@ -23,27 +24,31 @@ STX, ETX = 0x02, 0x03
 
 # ---------- 명령 (PC -> UNO) ----------
 PING, GET_STATUS, PLAY, STOP = 0x01, 0x02, 0x10, 0x11
-SET_UNIT, SET_SOUND, SET_LIGHT, CLEAR = 0x20, 0x21, 0x22, 0x30
+SET_UNIT, SET_SOUND, SET_LIGHT, SET_FAN, CLEAR = 0x20, 0x21, 0x22, 0x23, 0x30
 SAFE_OPEN, SAFE_LOCK, SET_PASSWORD = 0x40, 0x41, 0x42
 # ---------- 응답 / 이벤트 (UNO -> PC) ----------
 RSP_ACK, RSP_NAK, RSP_STATUS = 0x80, 0x81, 0xB0
 EVT_INPUT, EVT_DIGIT, EVT_ERROR = 0x90, 0x91, 0x92
-EVT_SAFE, EVT_PLAY_DONE, EVT_UNIT, EVT_LIGHT = 0x93, 0x94, 0x95, 0x96
+EVT_SAFE, EVT_PLAY_DONE, EVT_UNIT, EVT_LIGHT, EVT_SENSOR = 0x93, 0x94, 0x95, 0x96, 0x97
 
 CMD_NAME = {
     PING: "PING", GET_STATUS: "GET_STATUS", PLAY: "PLAY", STOP: "STOP",
-    SET_UNIT: "SET_UNIT", SET_SOUND: "SET_SOUND", SET_LIGHT: "SET_LIGHT", CLEAR: "CLEAR",
+    SET_UNIT: "SET_UNIT", SET_SOUND: "SET_SOUND", SET_LIGHT: "SET_LIGHT",
+    SET_FAN: "SET_FAN", CLEAR: "CLEAR",
     SAFE_OPEN: "SAFE_OPEN", SAFE_LOCK: "SAFE_LOCK", SET_PASSWORD: "SET_PASSWORD",
     RSP_ACK: "ACK", RSP_NAK: "NAK", RSP_STATUS: "STATUS",
     EVT_INPUT: "EVT_INPUT", EVT_DIGIT: "EVT_DIGIT", EVT_ERROR: "EVT_ERROR",
     EVT_SAFE: "EVT_SAFE", EVT_PLAY_DONE: "EVT_PLAY_DONE", EVT_UNIT: "EVT_UNIT", EVT_LIGHT: "EVT_LIGHT",
+    EVT_SENSOR: "EVT_SENSOR",
 }
 NAK_REASON = {1: "알 수 없는 CMD", 2: "LEN 오류", 3: "값 범위 밖", 4: "재생 중", 5: "프레임 오류"}
 IN_ERR = {1: "숫자에 없는 부호", 2: "입력 시간 초과", 3: "버퍼 가득 참", 4: "입력한 숫자 없음"}
 SAFE_STATE = {0: ("닫힘", "#1f4e79"), 1: ("열림", "#1e8449"), 2: ("입력 잠금 (30초)", "#c0392b")}
 SAFE_EVENT = {1: "금고 열림", 2: "금고 닫힘", 3: "비밀번호 틀림", 4: "3회 실패 → 30초 입력 잠금",
-              5: "입력 잠금 해제", 6: "비밀번호 변경됨"}
-BY = {0: "스위치", 1: "PC", 2: "시간"}
+              5: "입력 잠금 해제", 6: "비밀번호 변경됨", 7: "사람 접근", 8: "사람 떠남"}
+BY = {0: "스위치", 1: "PC", 2: "시간", 3: "초음파"}
+FAN_MODE = {0: "자동", 1: "강제 켬", 2: "강제 끔"}
+SENSOR_NONE = 0x7FFF     # 온도·습도를 아직 못 읽음
 STATE_NAME = {0: "대기", 1: "입력 중", 2: "재생 중"}
 
 # 숫자 모스부호 (점 = 0, 선 = 1, 첫 기호가 bit4)
@@ -119,8 +124,8 @@ class App:
         self.rxq = queue.Queue()
         self.pending = None            # (cmd, 보낸 시각)
         root.title("모스부호 금고 - 관리자 콘솔")
-        root.geometry("960x680")
-        root.minsize(820, 560)
+        root.geometry("960x780")
+        root.minsize(820, 640)
         self.build_ui()
         self.refresh_ports()
         self.root.after(30, self.poll)
@@ -180,6 +185,17 @@ class App:
         self.light_lbl.grid(row=3, column=0, sticky="w")
         self.light_bar = ttk.Progressbar(info, maximum=1023, length=200)
         self.light_bar.grid(row=3, column=1, padx=6)
+        self.dist_lbl = ttk.Label(info, text="거리: - cm")
+        self.dist_lbl.grid(row=4, column=0, sticky="w")
+        self.near_lbl = ttk.Label(info, text="접근: -")
+        self.near_lbl.grid(row=4, column=1, sticky="w", padx=6)
+        self.temp_lbl = ttk.Label(info, text="온도: - ℃")
+        self.temp_lbl.grid(row=5, column=0, sticky="w")
+        self.hum_lbl = ttk.Label(info, text="습도: - %")
+        self.hum_lbl.grid(row=5, column=1, sticky="w", padx=6)
+        self.fan_lbl = ttk.Label(info, text="환기 팬: -")
+        self.fan_lbl.grid(row=6, column=0, columnspan=2, sticky="w")
+        self.fan_mode = 0              # 마지막으로 알게 된 팬 모드
 
         ttk.Label(left, text="금고 기록").pack(anchor="w")
         self.num_list = tk.Listbox(left, height=5, font=("Helvetica", 13))
@@ -228,6 +244,13 @@ class App:
         self.light_log_var = tk.IntVar(value=0)
         ttk.Checkbutton(right, text="조도 값 0.5초마다 로그에 표시",
                         variable=self.light_log_var).pack(anchor="w")
+        ttk.Label(right, text="환기 팬").pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(right)
+        row.pack(fill="x")
+        self.fan_var = tk.IntVar(value=0)
+        for v, text in ((0, "자동"), (1, "켜기"), (2, "끄기")):
+            ttk.Radiobutton(row, text=text, value=v, variable=self.fan_var,
+                            command=self.cmd_fan).pack(side="left")
         self.light_on = False          # 마지막으로 받은 가림(누름) 상태
         self.light_on_t = 0.0          # 가리기 시작한 시각 (PC 기준)
 
@@ -359,6 +382,10 @@ class App:
             return
         self.send(SET_UNIT, [v >> 8, v & 0xFF])
 
+    def cmd_fan(self):
+        self.fan_mode = self.fan_var.get()
+        self.send(SET_FAN, [self.fan_mode])
+
     def cmd_raw(self):
         """검사 없이 그대로 보낸다 : 보드의 오류 처리(NAK)를 확인하는 용도"""
         if not self.ser:
@@ -397,6 +424,16 @@ class App:
         self.sym_lbl.config(text=" ".join(marks))
         self.buf_lbl.config(text=digits)
 
+    def show_fan(self, on, mode=None):
+        if mode is not None:
+            self.fan_mode = mode
+        self.fan_lbl.config(text=f"환기 팬: {'켜짐' if on else '꺼짐'} ({FAN_MODE.get(self.fan_mode, '?')})",
+                            foreground="green" if on else "black")
+
+    def show_near(self, near):
+        self.near_lbl.config(text=f"접근: {'● 사람 있음' if near else '없음'}",
+                             foreground="darkorange" if near else "black")
+
     def handle(self, cmd, d):
         name = CMD_NAME.get(cmd, f"0x{cmd:02X}")
         raw = hexs(bytes([STX, cmd, len(d)]) + d + bytes([ETX]))
@@ -409,7 +446,7 @@ class App:
         elif cmd == RSP_NAK and len(d) == 2:
             self.write_log(f"RX NAK        {CMD_NAME.get(d[0], hex(d[0]))}: "
                            f"{NAK_REASON.get(d[1], d[1])}   [{raw}]", "err")
-        elif cmd == RSP_STATUS and len(d) >= 10:
+        elif cmd == RSP_STATUS and len(d) >= 13:
             unit = (d[1] << 8) | d[2]
             src = "가변저항" if d[3] else "PC"
             self.state_lbl.config(text=f"상태: {STATE_NAME.get(d[0], d[0])}   "
@@ -418,12 +455,17 @@ class App:
             self.sound_var.set(d[4])
             self.light_var.set(d[5])
             self.show_safe(d[6], d[7])
-            self.show_input(d[8], d[9], d[10:].decode(errors="replace"))
+            self.fan_var.set(d[8])
+            self.show_fan(d[9], d[8])
+            self.show_near(d[10])
+            self.show_input(d[11], d[12], d[13:].decode(errors="replace"))
             self.conn_lbl.config(text=f"{self.port_cb.get()} 연결됨", foreground="green")
             self.write_log(f"RX STATUS     {STATE_NAME.get(d[0], d[0])}, 단위 {unit}ms({src}), "
                            f"빛 입력 {'켬' if d[5] else '끔'}, "
                            f"금고 {SAFE_STATE.get(d[6], ('?',))[0]}, 실패 {d[7]}, "
-                           f"숫자 '{d[10:].decode(errors='replace')}'   [{raw}]")
+                           f"팬 {FAN_MODE.get(d[8], d[8])}/{'켜짐' if d[9] else '꺼짐'}, "
+                           f"접근 {'있음' if d[10] else '없음'}, "
+                           f"숫자 '{d[13:].decode(errors='replace')}'   [{raw}]")
         elif cmd == EVT_INPUT and len(d) >= 2:
             self.show_input(d[0], d[1], d[2:].decode(errors="replace"))
         elif cmd == EVT_DIGIT and len(d) == 2:
@@ -433,6 +475,10 @@ class App:
         elif cmd == EVT_SAFE and len(d) == 3:
             ev, fails, by = d
             msg = f"{SAFE_EVENT.get(ev, ev)} ({BY.get(by, by)})"
+            if ev == 2 and by == 3:
+                msg = "자동 잠금 (열린 채 사람 없음 10초)"
+            if ev in (7, 8):
+                self.show_near(ev == 7)
             if ev in (3, 4):
                 msg += f"  실패 {fails}/3"
             state = {1: 1, 2: 0, 3: 0, 4: 2, 5: 0}.get(ev)
@@ -466,6 +512,20 @@ class App:
                     self.write_log(f"RX 빛 뗌      값 {val} (기준 {base}), 약 {ms}ms 가림   [{raw}]", "evt")
             elif self.light_log_var.get():       # 주기 보고 : 체크했을 때만
                 self.write_log(f"RX 조도       값 {val} (기준 {base}, 누름 {base - 150}↓)   [{raw}]")
+        elif cmd == EVT_SENSOR and len(d) == 8:   # 1초마다 오므로 로그에는 찍지 않음
+            dist = (d[0] << 8) | d[1]
+            temp = (d[2] << 8) | d[3]
+            hum = (d[4] << 8) | d[5]
+            self.dist_lbl.config(text=f"거리: {dist} cm" if dist else "거리: 범위 밖")
+            if temp == SENSOR_NONE:
+                self.temp_lbl.config(text="온도: - ℃")
+            else:
+                if temp >= 0x8000:                # 부호 있는 16비트
+                    temp -= 0x10000
+                self.temp_lbl.config(text=f"온도: {temp / 10:.1f} ℃")
+            self.hum_lbl.config(text="습도: - %" if hum == SENSOR_NONE else f"습도: {hum / 10:.1f} %")
+            self.show_fan(d[6])
+            self.show_near(d[7])
         else:
             self.write_log(f"RX 명세와 다른 패킷 {name}   [{raw}]", "err")
 
