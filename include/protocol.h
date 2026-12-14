@@ -37,7 +37,7 @@ const byte EVT_ERROR     = 0x92;  // [원인, 기호 비트] 입력 오류
 const byte EVT_SAFE      = 0x93;  // [사건, 실패 수, 원인] 금고 상태 변화
 const byte EVT_PLAY_DONE = 0x94;  // [0 완료 / 1 중지]
 const byte EVT_UNIT      = 0x95;  // [단위시간(2), 가변저항 값(2)]
-const byte EVT_LIGHT     = 0x96;  // [조도 값(2), 기준값(2), 빛 켜짐] 0.5초마다
+const byte EVT_LIGHT     = 0x96;  // [조도 값(2), 기준값(2), 가림(누름) 0/1] 0.5초마다 + 가림/뗌 순간
 
 // ---------- NAK 오류 코드 ----------
 const byte ERR_CMD   = 1;  // 알 수 없는 CMD

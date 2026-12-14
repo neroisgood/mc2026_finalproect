@@ -225,6 +225,11 @@ class App:
         self.light_var = tk.IntVar(value=1)
         ttk.Checkbutton(right, text="조도센서(빛) 모스 입력", variable=self.light_var,
                         command=lambda: self.send(SET_LIGHT, [self.light_var.get()])).pack(anchor="w")
+        self.light_log_var = tk.IntVar(value=0)
+        ttk.Checkbutton(right, text="조도 값 0.5초마다 로그에 표시",
+                        variable=self.light_log_var).pack(anchor="w")
+        self.light_on = False          # 마지막으로 받은 가림(누름) 상태
+        self.light_on_t = 0.0          # 가리기 시작한 시각 (PC 기준)
 
         row = ttk.Frame(right)
         row.pack(fill="x", pady=(10, 0))
@@ -242,7 +247,7 @@ class App:
 
         table = "숫자 모스부호\n" + "\n".join(
             f"  {d} : {symbols_text(MORSE[d], 5)}" for d in [1, 2, 3, 4, 5, 6, 7, 8, 9, 0])
-        table += "\n\nSW1 누르기 또는 조도센서에 빛 비추기\n점 : 짧게 (2단위 미만)\n선 : 길게 (2단위 이상)\nSW2 지우기\nSW3 비밀번호 확인 / 열렸으면 잠그기"
+        table += "\n\nSW1 누르기 또는 손전등 비춘 조도센서 가리기\n점 : 짧게 (2단위 미만)\n선 : 길게 (2단위 이상)\nSW2 지우기\nSW3 비밀번호 확인 / 열렸으면 잠그기"
         ttk.Label(right, text=table, font=("Courier", 12), justify="left").pack(anchor="w", pady=(10, 0))
 
         self.log.tag_config("tx", foreground="blue")
@@ -447,9 +452,20 @@ class App:
         elif cmd == EVT_LIGHT and len(d) == 5:
             val = (d[0] << 8) | d[1]
             base = (d[2] << 8) | d[3]
-            self.light_lbl.config(text=f"조도센서: {val} (기준 {base}, 켜짐 {base + 150}↑)"
-                                       + ("  ● 빛 감지" if d[4] else ""))
+            self.light_lbl.config(text=f"조도센서: {val} (기준 {base}, 누름 {base - 150}↓)"
+                                       + ("  ● 가림(누름)" if d[4] else ""))
             self.light_bar["value"] = val
+            on = bool(d[4])
+            if on != self.light_on:              # 가림/뗌 순간 : 항상 로그
+                self.light_on = on
+                if on:
+                    self.light_on_t = time.time()
+                    self.write_log(f"RX 빛 가림    값 {val} (기준 {base})   [{raw}]", "evt")
+                else:
+                    ms = int((time.time() - self.light_on_t) * 1000)
+                    self.write_log(f"RX 빛 뗌      값 {val} (기준 {base}), 약 {ms}ms 가림   [{raw}]", "evt")
+            elif self.light_log_var.get():       # 주기 보고 : 체크했을 때만
+                self.write_log(f"RX 조도       값 {val} (기준 {base}, 누름 {base - 150}↓)   [{raw}]")
         else:
             self.write_log(f"RX 명세와 다른 패킷 {name}   [{raw}]", "err")
 

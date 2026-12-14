@@ -2,7 +2,7 @@
 //  기말 프로젝트 : 모스부호 금고 (Morse Code Safe)
 //  보드 : Arduino UNO (ATmega328P, 16MHz)
 //
-//  - SW1을 짧게/길게 누르거나, 조도센서에 빛(손전등)을 짧게/길게 비춰
+//  - SW1을 짧게/길게 누르거나, 손전등을 비춘 조도센서를 짧게/길게 가려
 //    모스부호(점/선)로 숫자를 입력한다.
 //  - SW3을 누르면 비밀번호와 비교해 맞으면 서보가 돌아 금고가 열린다.
 //    3번 틀리면 30초 동안 입력을 잠근다.
@@ -26,7 +26,7 @@ const byte SW_KEY     = (1 << PB2);  // SW1 D10 : 모스 키
 const byte SW_DEL     = (1 << PB3);  // SW2 D11 : 지우기
 const byte SW_SEND    = (1 << PB4);  // SW3 D12 : 숫자 확정 후 PC로 전송
 const int  POT_PIN    = A1;          // 가변저항 : 단위 시간
-const int  LDR_PIN    = A3;          // 조도센서 GL5528 : 빛 모스 키 (밝을수록 큰 값)
+const int  LDR_PIN    = A3;          // 조도센서 GL5528 : 빛 모스 키 (밝을수록 큰 값, 가리면 누름)
 const int  BUZZER_PIN = A2;          // 수동 부저 (PC2)
 const int  RING_PIN   = A4;          // NeoPixel Data In
 const int  RING_N     = 16;
@@ -39,8 +39,9 @@ const unsigned long RX_TIMEOUT   = 50;   // 패킷 도중 끊김 판정
 const unsigned long POT_INTERVAL = 100;  // 가변저항 읽는 간격
 const unsigned long LIGHT_INTERVAL = 10; // 조도센서 읽는 간격
 const unsigned long LIGHT_REPORT_MS = 500; // EVT_LIGHT 보내는 간격
-const int LIGHT_ON_DELTA  = 150;         // 기준보다 이만큼 밝으면 "누름"
-const int LIGHT_OFF_DELTA = 80;          // 기준 + 이 값 아래로 내려가면 "뗌" (히스테리시스)
+const int LIGHT_ON_DELTA  = 150;         // 기준(비춘 밝기)보다 이만큼 어두워지면 "누름"
+const int LIGHT_OFF_DELTA = 80;          // 기준 - 이 값 위로 밝아지면 "뗌" (히스테리시스)
+const unsigned long LIGHT_HOLD_MAX = 3000; // 이보다 오래 어두우면 손전등이 꺼진 것으로 보고 누름 취소
 const unsigned long FLASH_MS     = 300;  // 링 번쩍임 시간
 const unsigned long INPUT_HOLD_MS = 10000; // 기호 사이를 이만큼 쉬면 입력 중인 숫자 취소
 const int  UNIT_MIN = 50;                // 단위 시간 범위 (ms)
@@ -91,9 +92,10 @@ bool key_pressed = false;        // 키(스위치 또는 빛)가 눌린 상태
 byte key_src = 0;                // 지금 누르고 있는 입력 장치
 bool sw_down = false;            // 채터링을 거른 SW1 상태
 bool light_enabled = true;       // 조도센서 입력 사용
-bool light_down = false;         // 빛이 켜진 상태
+bool light_down = false;         // 센서가 가려진(어두운) 상태 = 누름
 int  light_value = 0;            // 조도 ADC 값
-long light_base = 0;             // 주변 밝기 기준값 (x16 고정소수점)
+long light_base = 0;             // 손전등을 비춘 밝기 기준값 (x16 고정소수점)
+unsigned long light_down_ms = 0; // 가려지기 시작한 시각
 bool key_blocked = false;        // 재생 중에 누른 키는 무시
 unsigned long key_press_ms = 0;
 unsigned long last_release_ms = 0;
@@ -526,7 +528,19 @@ void key_task() {
   else if (!down && sw_down) { sw_down = false; key_release(SRC_SWITCH, t); }
 }
 
-// 조도센서 : 10ms마다 읽어 빛이 켜지고 꺼지는 순간을 키처럼 쓴다
+// 빛으로 누르던 것을 기호 없이 끝냄 (손전등이 꺼짐, PC가 빛 입력을 끔)
+void light_cancel() {
+  light_down = false;
+  if (key_pressed && key_src == SRC_LIGHT) {
+    key_pressed = false;
+    key_blocked = false;
+    buzzer(false);
+    ring_show_input();
+  }
+}
+
+// 조도센서 : 손전등을 비춘 상태가 기본. 10ms마다 읽어 센서를 가리는(어두워지는) 동안을
+// 키를 누른 것으로 쓴다.
 void light_task() {
   static unsigned long t0 = 0, report_t0 = 0;
   unsigned long now = millis();
@@ -536,17 +550,30 @@ void light_task() {
   light_value = analogRead(LDR_PIN);
   int base = light_base / 16;
 
+  bool changed = false;
   if (light_enabled) {
     if (!light_down) {
-      light_base += (light_value - base) / 4;  // 빛이 꺼져 있을 때만 기준이 천천히 따라감 (1/64씩)
-      if (light_value > base + LIGHT_ON_DELTA) { light_down = true; key_press(SRC_LIGHT, now); }
-    } else if (light_value < base + LIGHT_OFF_DELTA) {
+      light_base += (light_value - base) / 4;  // 가리지 않을 때만 기준이 천천히 따라감 (1/64씩)
+      if (light_value < base - LIGHT_ON_DELTA) {   // 어두워짐 -> 누름
+        light_down = true;
+        light_down_ms = now;
+        changed = true;
+        key_press(SRC_LIGHT, now);
+      }
+    } else if (light_value > base - LIGHT_OFF_DELTA) {  // 다시 밝아짐 -> 뗌
       light_down = false;
+      changed = true;
       key_release(SRC_LIGHT, now);
+    } else if (now - light_down_ms >= LIGHT_HOLD_MAX) {
+      // 너무 오래 어두움 : 손전등이 꺼졌거나 치운 것. 기호 없이 끝내고 지금 밝기를 새 기준으로
+      light_cancel();
+      light_base = (long)light_value * 16;
+      changed = true;
     }
   }
 
-  if (now - report_t0 >= LIGHT_REPORT_MS) {   // 0.5초마다 PC로 조도 값 보고
+  // 0.5초마다, 그리고 가리거나 뗀 순간 바로 PC로 조도 값 보고
+  if (changed || now - report_t0 >= LIGHT_REPORT_MS) {
     report_t0 = now;
     byte d[5] = {(byte)(light_value >> 8), (byte)light_value,
                  (byte)(base >> 8), (byte)base, (byte)light_down};
@@ -740,15 +767,7 @@ void handle_packet() {
       if (rx_data[0] > 1) { send_nak(rx_cmd, ERR_RANGE); return; }
       send_ack(rx_cmd);
       light_enabled = rx_data[0];
-      if (!light_enabled && light_down) {   // 빛으로 누르던 중이면 입력 없이 끝냄
-        light_down = false;
-        if (key_pressed && key_src == SRC_LIGHT) {
-          key_pressed = false;
-          key_blocked = false;
-          buzzer(false);
-          ring_show_input();
-        }
-      }
+      if (!light_enabled && light_down) light_cancel();   // 빛으로 누르던 중이면 입력 없이 끝냄
       break;
 
     case CLEAR:
@@ -862,7 +881,7 @@ void setup() {
   unit_reported = unit;
 
   light_value = analogRead(LDR_PIN);
-  light_base = (long)light_value * 16;   // 켜질 때 밝기를 처음 기준으로
+  light_base = (long)light_value * 16;   // 켜질 때 밝기를 처음 기준으로 (손전등을 비춘 뒤 켜면 좋음)
 
   interrupts();
   send_status();   // 부팅 직후 1회
