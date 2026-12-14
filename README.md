@@ -25,7 +25,7 @@ PC 프로그램은 관리자 콘솔로서 입력 상황과 금고 상태를 실�
 | 가변저항 B10K | A1 | 양 끝 5V/GND |
 | 수동 부저 | A2 | + → A2, − → GND |
 | NeoPixel Ring | A4 | Data In 앞에 220Ω, VDD는 UNO 5V |
-| SG90 서보 | A0 | V+ → **5V 어댑터**, GND → 어댑터 GND **와 UNO GND 공통** |
+| SG90 서보 ×2 | A0, A5 | 두 개가 같이 움직임. V+ → **5V 어댑터**, GND → 어댑터 GND **와 UNO GND 공통** |
 | 470µF | 서보 전원 | 어댑터 +5V와 GND 사이 |
 
 ## 강의 기법

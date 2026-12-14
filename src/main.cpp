@@ -28,7 +28,7 @@ const int  POT_PIN    = A1;          // 가변저항 : 단위 시간
 const int  BUZZER_PIN = A2;          // 수동 부저 (PC2)
 const int  RING_PIN   = A4;          // NeoPixel Data In
 const int  RING_N     = 16;
-const int  SERVO_PIN  = A0;          // SG90 Signal (전원은 외부 5V 어댑터)
+const int  SERVO_PIN[2] = {A0, A5};  // SG90 두 개 Signal, 같은 동작 (전원은 외부 5V 어댑터)
 
 // ===================== 시간·범위 =====================
 const unsigned long KEY_SETTLE   = 10;   // 키 채터링이 가라앉을 때까지 기다리는 시간
@@ -104,7 +104,7 @@ bool play_tone = false;          // true = 소리 내는 중, false = 쉬는 중
 unsigned long play_t0 = 0, play_wait = 0;
 
 // ===================== 금고 =====================
-Servo latch;
+Servo latch[2];                  // A0, A5 서보 (같이 움직임)
 byte safe_state = SAFE_CLOSED;
 byte fail_count = 0;
 unsigned long lockout_t0 = 0;
@@ -301,15 +301,17 @@ void beep_task() {
 //  (NeoPixel show()가 인터럽트를 막아 서보 펄스가 흔들리는 것을 피함)
 // =============================================================
 void servo_move(int angle) {
-  latch.write(angle);          // attach 전에 써 두면 처음부터 이 각도로 간다
-  latch.attach(SERVO_PIN);
+  for (byte i = 0; i < 2; i++) {
+    latch[i].write(angle);     // attach 전에 써 두면 처음부터 이 각도로 간다
+    latch[i].attach(SERVO_PIN[i]);
+  }
   servo_moving = true;
   servo_t0 = millis();
 }
 
 void servo_task() {
   if (servo_moving && millis() - servo_t0 >= SERVO_HOLD_MS) {
-    latch.detach();
+    for (byte i = 0; i < 2; i++) latch[i].detach();
     servo_moving = false;
   }
 }
