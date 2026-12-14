@@ -81,6 +81,8 @@ bool key_pressed = false;        // 채터링을 거른 키 상태
 bool key_blocked = false;        // 재생 중에 누른 키는 무시
 unsigned long key_press_ms = 0;
 unsigned long last_release_ms = 0;
+int  in_unit = 150;              // 숫자 하나를 입력하는 동안 고정한 단위 시간
+                                 // (입력 도중 가변저항을 돌려도 점/선 판정·시간 초과가 흔들리지 않게)
 byte sym_bits = 0;               // 지금까지 입력한 기호 (마지막 기호가 bit0)
 byte sym_count = 0;              // 지금까지 입력한 기호 수 (0~4)
 char num_buf[NUM_MAX];           // 해석한 숫자들 (ASCII)
@@ -474,6 +476,7 @@ void key_task() {
     key_press_ms = t;
     key_blocked = playing || safe_state == SAFE_LOCKOUT;  // 재생 중, 입력 잠금 중에는 무시
     if (!key_blocked) {
+      if (sym_count == 0) in_unit = unit;  // 새 숫자의 첫 기호 : 이때 단위 시간을 고정
       buzzer(true);
       ring_show_input();
     }
@@ -483,14 +486,14 @@ void key_task() {
     buzzer(false);
     unsigned long dur = t - key_press_ms;
     last_release_ms = t;
-    add_symbol(dur >= 2UL * unit ? 1 : 0);  // 2단위 이상이면 선, 아니면 점
+    add_symbol(dur >= 2UL * in_unit ? 1 : 0);  // 2단위 이상이면 선, 아니면 점
   }
 }
 
 // 기호를 넣다가 7단위 동안 아무것도 안 하면 취소
 void input_timeout_task() {
   if (sym_count == 0 || key_pressed) return;
-  if (millis() - last_release_ms < 7UL * unit) return;
+  if (millis() - last_release_ms < 7UL * in_unit) return;
   byte code = sym_bits;
   sym_bits = 0;
   sym_count = 0;
