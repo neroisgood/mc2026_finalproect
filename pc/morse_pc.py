@@ -196,6 +196,8 @@ class App:
         self.fan_lbl = ttk.Label(info, text="환기 팬: -")
         self.fan_lbl.grid(row=6, column=0, columnspan=2, sticky="w")
         self.fan_mode = 0              # 마지막으로 알게 된 팬 모드
+        self.fan_mode_req = 0          # 보낸 SET_FAN 값 (ACK가 오면 fan_mode로)
+        self.fan_on = None             # 마지막으로 받은 팬 상태 (None = 아직 모름)
 
         ttk.Label(left, text="금고 기록").pack(anchor="w")
         self.num_list = tk.Listbox(left, height=5, font=("Helvetica", 13))
@@ -210,6 +212,18 @@ class App:
         row.pack(fill="x")
         ttk.Button(row, text="열기", command=lambda: self.send(SAFE_OPEN)).pack(side="left")
         ttk.Button(row, text="잠그기", command=lambda: self.send(SAFE_LOCK)).pack(side="left", padx=2)
+
+        fanf = ttk.LabelFrame(right, text="환기 팬 (DC 모터)", padding=6)
+        fanf.pack(fill="x", pady=(10, 0))
+        self.fan_state_lbl = tk.Label(fanf, text="-", font=("Helvetica", 15, "bold"), fg="gray")
+        self.fan_state_lbl.pack(anchor="w")
+        row = ttk.Frame(fanf)
+        row.pack(fill="x", pady=(4, 0))
+        for v, text in ((1, "켜기"), (2, "끄기"), (0, "자동")):
+            ttk.Button(row, text=text, width=6,
+                       command=lambda v=v: self.cmd_fan(v)).pack(side="left", padx=(0, 2))
+        ttk.Label(fanf, text="자동 : 습도 60% 이상 켬, 55% 이하 끔",
+                  foreground="gray").pack(anchor="w", pady=(4, 0))
 
         ttk.Label(right, text="새 비밀번호 (숫자 4~8자리)").pack(anchor="w", pady=(10, 0))
         row = ttk.Frame(right)
@@ -244,13 +258,6 @@ class App:
         self.light_log_var = tk.IntVar(value=0)
         ttk.Checkbutton(right, text="조도 값 0.5초마다 로그에 표시",
                         variable=self.light_log_var).pack(anchor="w")
-        ttk.Label(right, text="환기 팬").pack(anchor="w", pady=(10, 0))
-        row = ttk.Frame(right)
-        row.pack(fill="x")
-        self.fan_var = tk.IntVar(value=0)
-        for v, text in ((0, "자동"), (1, "켜기"), (2, "끄기")):
-            ttk.Radiobutton(row, text=text, value=v, variable=self.fan_var,
-                            command=self.cmd_fan).pack(side="left")
         self.light_on = False          # 마지막으로 받은 가림(누름) 상태
         self.light_on_t = 0.0          # 가리기 시작한 시각 (PC 기준)
 
@@ -271,12 +278,20 @@ class App:
         table = "숫자 모스부호\n" + "\n".join(
             f"  {d} : {symbols_text(MORSE[d], 5)}" for d in [1, 2, 3, 4, 5, 6, 7, 8, 9, 0])
         table += "\n\nSW1 누르기 또는 손전등 비춘 조도센서 가리기\n점 : 짧게 (2단위 미만)\n선 : 길게 (2단위 이상)\nSW2 지우기\nSW3 비밀번호 확인 / 열렸으면 잠그기"
-        ttk.Label(right, text=table, font=("Courier", 12), justify="left").pack(anchor="w", pady=(10, 0))
+        # 표가 길어 창에 다 들어가지 않으므로 버튼으로 따로 연다
+        ttk.Button(right, text="모스부호 표 / 조작법",
+                   command=lambda: self.show_table(table)).pack(anchor="w", pady=(10, 0))
 
         self.log.tag_config("tx", foreground="blue")
         self.log.tag_config("rx", foreground="black")
         self.log.tag_config("err", foreground="red")
         self.log.tag_config("evt", foreground="darkgreen")
+
+    def show_table(self, text):
+        win = tk.Toplevel(self.root)
+        win.title("모스부호 표 / 조작법")
+        ttk.Label(win, text=text, font=("Courier", 12), justify="left", padding=12).pack()
+        ttk.Button(win, text="닫기", command=win.destroy).pack(pady=(0, 10))
 
     def write_log(self, text, tag="rx"):
         t = time.strftime("%H:%M:%S")
@@ -382,9 +397,9 @@ class App:
             return
         self.send(SET_UNIT, [v >> 8, v & 0xFF])
 
-    def cmd_fan(self):
-        self.fan_mode = self.fan_var.get()
-        self.send(SET_FAN, [self.fan_mode])
+    def cmd_fan(self, mode):
+        self.fan_mode_req = mode
+        self.send(SET_FAN, [mode])
 
     def cmd_raw(self):
         """검사 없이 그대로 보낸다 : 보드의 오류 처리(NAK)를 확인하는 용도"""
@@ -427,8 +442,15 @@ class App:
     def show_fan(self, on, mode=None):
         if mode is not None:
             self.fan_mode = mode
-        self.fan_lbl.config(text=f"환기 팬: {'켜짐' if on else '꺼짐'} ({FAN_MODE.get(self.fan_mode, '?')})",
+        on = bool(on)
+        mode_text = FAN_MODE.get(self.fan_mode, "?")
+        self.fan_lbl.config(text=f"환기 팬: {'켜짐' if on else '꺼짐'} ({mode_text})",
                             foreground="green" if on else "black")
+        self.fan_state_lbl.config(text=f"{'● 돌아가는 중' if on else '○ 멈춤'}   ({mode_text})",
+                                  fg="green" if on else "gray")
+        if self.fan_on is not None and on != self.fan_on:   # 켜짐/꺼짐이 바뀐 순간만 로그
+            self.write_log(f"RX 환기 팬 {'켜짐' if on else '꺼짐'} ({mode_text})", "evt")
+        self.fan_on = on
 
     def show_near(self, near):
         self.near_lbl.config(text=f"접근: {'● 사람 있음' if near else '없음'}",
@@ -442,6 +464,9 @@ class App:
             self.pending = None
 
         if cmd == RSP_ACK and len(d) == 1:
+            if d[0] == SET_FAN:                   # 보드가 받아들였을 때 모드를 바꿈
+                self.fan_mode = self.fan_mode_req
+                self.show_fan(self.fan_on)
             self.write_log(f"RX ACK        {CMD_NAME.get(d[0], hex(d[0]))}   [{raw}]")
         elif cmd == RSP_NAK and len(d) == 2:
             self.write_log(f"RX NAK        {CMD_NAME.get(d[0], hex(d[0]))}: "
@@ -455,7 +480,6 @@ class App:
             self.sound_var.set(d[4])
             self.light_var.set(d[5])
             self.show_safe(d[6], d[7])
-            self.fan_var.set(d[8])
             self.show_fan(d[9], d[8])
             self.show_near(d[10])
             self.show_input(d[11], d[12], d[13:].decode(errors="replace"))

@@ -52,6 +52,7 @@ const unsigned long LIGHT_REPORT_MS = 500; // EVT_LIGHT 보내는 간격
 const int LIGHT_ON_DELTA  = 150;         // 기준(비춘 밝기)보다 이만큼 어두워지면 "누름"
 const int LIGHT_OFF_DELTA = 80;          // 기준 - 이 값 위로 밝아지면 "뗌" (히스테리시스)
 const unsigned long LIGHT_HOLD_MAX = 3000; // 이보다 오래 어두우면 손전등이 꺼진 것으로 보고 누름 취소
+const unsigned long LIGHT_MUTE_MS = 1000;  // 서보가 멈춘 뒤에도 이만큼 빛 입력 무시 (문·걸쇠 그림자, 전원 흔들림)
 const unsigned long FLASH_MS     = 300;  // 링 번쩍임 시간
 const unsigned long INPUT_HOLD_MS = 10000; // 기호 사이를 이만큼 쉬면 입력 중인 숫자 취소
 const int  UNIT_MIN = 50;                // 단위 시간 범위 (ms)
@@ -607,7 +608,14 @@ void light_task() {
   int base = light_base / 16;
 
   bool changed = false;
-  if (light_enabled) {
+  // 서보가 도는 동안과 멈춘 뒤 1초 : 문·걸쇠가 움직여 빛이 바뀌므로 입력으로 보지 않는다.
+  // 누르던 것은 기호 없이 취소하고, 기준값을 지금 밝기에 바로 맞춰 끝난 뒤 새 밝기에서 시작한다.
+  bool muted = servo_moving || now - servo_t0 < SERVO_HOLD_MS + LIGHT_MUTE_MS;
+  if (light_enabled && muted) {
+    if (light_down) { light_cancel(); changed = true; }
+    light_base = (long)light_value * 16;
+    base = light_value;
+  } else if (light_enabled) {
     if (!light_down) {
       light_base += (light_value - base) / 4;  // 가리지 않을 때만 기준이 천천히 따라감 (1/64씩)
       if (light_value < base - LIGHT_ON_DELTA) {   // 어두워짐 -> 누름
