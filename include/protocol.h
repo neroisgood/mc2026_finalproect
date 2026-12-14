@@ -19,6 +19,7 @@ const byte PLAY       = 0x10;  // LEN 1~16 '0'~'9' -> ACK, 모스부호 재생
 const byte STOP       = 0x11;  // LEN 0           -> ACK, 재생 중지
 const byte SET_UNIT   = 0x20;  // LEN 2 (0 = 가변저항, 50~400ms 고정) -> ACK
 const byte SET_SOUND  = 0x21;  // LEN 1 (0 끔, 1 켬) -> ACK
+const byte SET_LIGHT  = 0x22;  // LEN 1 (0 끔, 1 켬) -> ACK, 조도센서 모스 입력
 const byte CLEAR      = 0x30;  // LEN 0           -> ACK, 입력 버퍼 비우기
 const byte SAFE_OPEN    = 0x40;  // LEN 0         -> ACK, 금고 열기 (원격)
 const byte SAFE_LOCK    = 0x41;  // LEN 0         -> ACK, 금고 잠그기
@@ -27,7 +28,7 @@ const byte SET_PASSWORD = 0x42;  // LEN 4~8 '0'~'9' -> ACK, 비밀번호 변경 
 // ---------- 응답 (UNO -> PC, 명령 하나에 하나) ----------
 const byte RSP_ACK    = 0x80;  // [받은 CMD]
 const byte RSP_NAK    = 0x81;  // [받은 CMD, 오류 코드]
-const byte RSP_STATUS = 0xB0;  // [상태, 단위시간(2), 출처, 소리, 금고, 실패 수, 기호 수, 기호 비트, 숫자들...]
+const byte RSP_STATUS = 0xB0;  // [상태, 단위시간(2), 출처, 소리, 빛 입력, 금고, 실패 수, 기호 수, 기호 비트, 숫자들...]
 
 // ---------- 이벤트 (UNO -> PC, 보드에서 일이 생길 때) ----------
 const byte EVT_INPUT     = 0x90;  // [기호 수, 기호 비트, 숫자들...] 입력 상태가 바뀔 때
@@ -36,6 +37,7 @@ const byte EVT_ERROR     = 0x92;  // [원인, 기호 비트] 입력 오류
 const byte EVT_SAFE      = 0x93;  // [사건, 실패 수, 원인] 금고 상태 변화
 const byte EVT_PLAY_DONE = 0x94;  // [0 완료 / 1 중지]
 const byte EVT_UNIT      = 0x95;  // [단위시간(2), 가변저항 값(2)]
+const byte EVT_LIGHT     = 0x96;  // [조도 값(2), 기준값(2), 빛 켜짐] 0.5초마다
 
 // ---------- NAK 오류 코드 ----------
 const byte ERR_CMD   = 1;  // 알 수 없는 CMD
