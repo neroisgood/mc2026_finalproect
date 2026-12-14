@@ -23,20 +23,20 @@ STX, ETX = 0x02, 0x03
 
 # ---------- 명령 (PC -> UNO) ----------
 PING, GET_STATUS, PLAY, STOP = 0x01, 0x02, 0x10, 0x11
-SET_UNIT, SET_SOUND, CLEAR = 0x20, 0x21, 0x30
+SET_UNIT, SET_SOUND, SET_LIGHT, CLEAR = 0x20, 0x21, 0x22, 0x30
 SAFE_OPEN, SAFE_LOCK, SET_PASSWORD = 0x40, 0x41, 0x42
 # ---------- 응답 / 이벤트 (UNO -> PC) ----------
 RSP_ACK, RSP_NAK, RSP_STATUS = 0x80, 0x81, 0xB0
 EVT_INPUT, EVT_DIGIT, EVT_ERROR = 0x90, 0x91, 0x92
-EVT_SAFE, EVT_PLAY_DONE, EVT_UNIT = 0x93, 0x94, 0x95
+EVT_SAFE, EVT_PLAY_DONE, EVT_UNIT, EVT_LIGHT = 0x93, 0x94, 0x95, 0x96
 
 CMD_NAME = {
     PING: "PING", GET_STATUS: "GET_STATUS", PLAY: "PLAY", STOP: "STOP",
-    SET_UNIT: "SET_UNIT", SET_SOUND: "SET_SOUND", CLEAR: "CLEAR",
+    SET_UNIT: "SET_UNIT", SET_SOUND: "SET_SOUND", SET_LIGHT: "SET_LIGHT", CLEAR: "CLEAR",
     SAFE_OPEN: "SAFE_OPEN", SAFE_LOCK: "SAFE_LOCK", SET_PASSWORD: "SET_PASSWORD",
     RSP_ACK: "ACK", RSP_NAK: "NAK", RSP_STATUS: "STATUS",
     EVT_INPUT: "EVT_INPUT", EVT_DIGIT: "EVT_DIGIT", EVT_ERROR: "EVT_ERROR",
-    EVT_SAFE: "EVT_SAFE", EVT_PLAY_DONE: "EVT_PLAY_DONE", EVT_UNIT: "EVT_UNIT",
+    EVT_SAFE: "EVT_SAFE", EVT_PLAY_DONE: "EVT_PLAY_DONE", EVT_UNIT: "EVT_UNIT", EVT_LIGHT: "EVT_LIGHT",
 }
 NAK_REASON = {1: "알 수 없는 CMD", 2: "LEN 오류", 3: "값 범위 밖", 4: "재생 중", 5: "프레임 오류"}
 IN_ERR = {1: "숫자에 없는 부호", 2: "입력 시간 초과", 3: "버퍼 가득 참", 4: "입력한 숫자 없음"}
@@ -119,7 +119,8 @@ class App:
         self.rxq = queue.Queue()
         self.pending = None            # (cmd, 보낸 시각)
         root.title("모스부호 금고 - 관리자 콘솔")
-        root.geometry("960x720")
+        root.geometry("960x680")
+        root.minsize(820, 560)
         self.build_ui()
         self.refresh_ports()
         self.root.after(30, self.poll)
@@ -137,6 +138,11 @@ class App:
         self.conn_lbl = ttk.Label(top, text="연결 안 됨", foreground="gray")
         self.conn_lbl.pack(side="left", padx=8)
 
+        # ---- 아래 : 로그 ----
+        logf = ttk.LabelFrame(self.root, text="통신 로그", padding=4)
+        logf.pack(side="bottom", fill="x", padx=6, pady=(0, 6))
+        self.log = tk.Text(logf, height=8, font=("Courier", 11))
+        self.log.pack(fill="both", expand=True)
         body = ttk.Frame(self.root, padding=6)
         body.pack(fill="both", expand=True)
 
@@ -170,9 +176,13 @@ class App:
         self.pot_lbl.grid(row=2, column=0, sticky="w")
         self.pot_bar = ttk.Progressbar(info, maximum=1023, length=200)
         self.pot_bar.grid(row=2, column=1, padx=6)
+        self.light_lbl = ttk.Label(info, text="조도센서: -")
+        self.light_lbl.grid(row=3, column=0, sticky="w")
+        self.light_bar = ttk.Progressbar(info, maximum=1023, length=200)
+        self.light_bar.grid(row=3, column=1, padx=6)
 
         ttk.Label(left, text="금고 기록").pack(anchor="w")
-        self.num_list = tk.Listbox(left, height=8, font=("Helvetica", 13))
+        self.num_list = tk.Listbox(left, height=5, font=("Helvetica", 13))
         self.num_list.pack(fill="both", expand=True)
 
         # ---- 오른쪽 : 명령 ----
@@ -212,6 +222,9 @@ class App:
         self.sound_var = tk.IntVar(value=1)
         ttk.Checkbutton(right, text="부저 소리", variable=self.sound_var,
                         command=lambda: self.send(SET_SOUND, [self.sound_var.get()])).pack(anchor="w", pady=(10, 0))
+        self.light_var = tk.IntVar(value=1)
+        ttk.Checkbutton(right, text="조도센서(빛) 모스 입력", variable=self.light_var,
+                        command=lambda: self.send(SET_LIGHT, [self.light_var.get()])).pack(anchor="w")
 
         row = ttk.Frame(right)
         row.pack(fill="x", pady=(10, 0))
@@ -229,14 +242,9 @@ class App:
 
         table = "숫자 모스부호\n" + "\n".join(
             f"  {d} : {symbols_text(MORSE[d], 5)}" for d in [1, 2, 3, 4, 5, 6, 7, 8, 9, 0])
-        table += "\n\n점 : 짧게 (2단위 미만)\n선 : 길게 (2단위 이상)\nSW2 지우기\nSW3 비밀번호 확인 / 열렸으면 잠그기"
+        table += "\n\nSW1 누르기 또는 조도센서에 빛 비추기\n점 : 짧게 (2단위 미만)\n선 : 길게 (2단위 이상)\nSW2 지우기\nSW3 비밀번호 확인 / 열렸으면 잠그기"
         ttk.Label(right, text=table, font=("Courier", 12), justify="left").pack(anchor="w", pady=(10, 0))
 
-        # ---- 아래 : 로그 ----
-        logf = ttk.LabelFrame(self.root, text="통신 로그", padding=4)
-        logf.pack(fill="both", expand=False, padx=6, pady=(0, 6))
-        self.log = tk.Text(logf, height=10, font=("Courier", 11))
-        self.log.pack(fill="both", expand=True)
         self.log.tag_config("tx", foreground="blue")
         self.log.tag_config("rx", foreground="black")
         self.log.tag_config("err", foreground="red")
@@ -396,19 +404,21 @@ class App:
         elif cmd == RSP_NAK and len(d) == 2:
             self.write_log(f"RX NAK        {CMD_NAME.get(d[0], hex(d[0]))}: "
                            f"{NAK_REASON.get(d[1], d[1])}   [{raw}]", "err")
-        elif cmd == RSP_STATUS and len(d) >= 9:
+        elif cmd == RSP_STATUS and len(d) >= 10:
             unit = (d[1] << 8) | d[2]
             src = "가변저항" if d[3] else "PC"
             self.state_lbl.config(text=f"상태: {STATE_NAME.get(d[0], d[0])}   "
                                        f"소리: {'켬' if d[4] else '끔'}")
             self.unit_lbl.config(text=f"단위 시간: {unit} ms ({src})")
             self.sound_var.set(d[4])
-            self.show_safe(d[5], d[6])
-            self.show_input(d[7], d[8], d[9:].decode(errors="replace"))
+            self.light_var.set(d[5])
+            self.show_safe(d[6], d[7])
+            self.show_input(d[8], d[9], d[10:].decode(errors="replace"))
             self.conn_lbl.config(text=f"{self.port_cb.get()} 연결됨", foreground="green")
             self.write_log(f"RX STATUS     {STATE_NAME.get(d[0], d[0])}, 단위 {unit}ms({src}), "
-                           f"금고 {SAFE_STATE.get(d[5], ('?',))[0]}, 실패 {d[6]}, "
-                           f"숫자 '{d[9:].decode(errors='replace')}'   [{raw}]")
+                           f"빛 입력 {'켬' if d[5] else '끔'}, "
+                           f"금고 {SAFE_STATE.get(d[6], ('?',))[0]}, 실패 {d[7]}, "
+                           f"숫자 '{d[10:].decode(errors='replace')}'   [{raw}]")
         elif cmd == EVT_INPUT and len(d) >= 2:
             self.show_input(d[0], d[1], d[2:].decode(errors="replace"))
         elif cmd == EVT_DIGIT and len(d) == 2:
@@ -434,6 +444,12 @@ class App:
             self.unit_lbl.config(text=f"단위 시간: {unit} ms (가변저항)")
             self.pot_lbl.config(text=f"가변저항: {pot}")
             self.pot_bar["value"] = pot
+        elif cmd == EVT_LIGHT and len(d) == 5:
+            val = (d[0] << 8) | d[1]
+            base = (d[2] << 8) | d[3]
+            self.light_lbl.config(text=f"조도센서: {val} (기준 {base}, 켜짐 {base + 150}↑)"
+                                       + ("  ● 빛 감지" if d[4] else ""))
+            self.light_bar["value"] = val
         else:
             self.write_log(f"RX 명세와 다른 패킷 {name}   [{raw}]", "err")
 

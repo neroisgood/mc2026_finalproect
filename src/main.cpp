@@ -2,7 +2,8 @@
 //  기말 프로젝트 : 모스부호 금고 (Morse Code Safe)
 //  보드 : Arduino UNO (ATmega328P, 16MHz)
 //
-//  - SW1을 짧게/길게 눌러 모스부호(점/선)로 숫자를 입력한다.
+//  - SW1을 짧게/길게 누르거나, 조도센서에 빛(손전등)을 짧게/길게 비춰
+//    모스부호(점/선)로 숫자를 입력한다.
 //  - SW3을 누르면 비밀번호와 비교해 맞으면 서보가 돌아 금고가 열린다.
 //    3번 틀리면 30초 동안 입력을 잠근다.
 //  - PC는 입력 상황을 실시간으로 보고, 원격 열기/잠그기, 비밀번호 변경,
@@ -10,7 +11,7 @@
 //  - 가변저항으로 단위 시간(점 길이)을 조절한다.
 //
 //  사용 기법 : PCINT 인터럽트(스위치), Timer2 CTC 인터럽트(부저),
-//              Timer1 PWM(서보, Servo 라이브러리), ADC(가변저항),
+//              Timer1 PWM(서보, Servo 라이브러리), ADC(가변저항, 조도센서),
 //              UART(PC 통신, 수신 인터럽트), EEPROM(비밀번호 저장)
 // =============================================================
 #include <Arduino.h>
@@ -25,6 +26,7 @@ const byte SW_KEY     = (1 << PB2);  // SW1 D10 : 모스 키
 const byte SW_DEL     = (1 << PB3);  // SW2 D11 : 지우기
 const byte SW_SEND    = (1 << PB4);  // SW3 D12 : 숫자 확정 후 PC로 전송
 const int  POT_PIN    = A1;          // 가변저항 : 단위 시간
+const int  LDR_PIN    = A3;          // 조도센서 GL5528 : 빛 모스 키 (밝을수록 큰 값)
 const int  BUZZER_PIN = A2;          // 수동 부저 (PC2)
 const int  RING_PIN   = A4;          // NeoPixel Data In
 const int  RING_N     = 16;
@@ -35,6 +37,10 @@ const unsigned long KEY_SETTLE   = 10;   // 키 채터링이 가라앉을 때까
 const unsigned long SW_STABLE    = 30;   // SW2/SW3 : 이만큼 조용했다가 눌려야 진짜 누름
 const unsigned long RX_TIMEOUT   = 50;   // 패킷 도중 끊김 판정
 const unsigned long POT_INTERVAL = 100;  // 가변저항 읽는 간격
+const unsigned long LIGHT_INTERVAL = 10; // 조도센서 읽는 간격
+const unsigned long LIGHT_REPORT_MS = 500; // EVT_LIGHT 보내는 간격
+const int LIGHT_ON_DELTA  = 150;         // 기준보다 이만큼 밝으면 "누름"
+const int LIGHT_OFF_DELTA = 80;          // 기준 + 이 값 아래로 내려가면 "뗌" (히스테리시스)
 const unsigned long FLASH_MS     = 300;  // 링 번쩍임 시간
 const unsigned long INPUT_HOLD_MS = 10000; // 기호 사이를 이만큼 쉬면 입력 중인 숫자 취소
 const int  UNIT_MIN = 50;                // 단위 시간 범위 (ms)
@@ -68,6 +74,8 @@ const uint32_t C_PRESS = Adafruit_NeoPixel::Color(40, 30, 0, 0);  // 누르는 �
 const uint32_t C_OK    = Adafruit_NeoPixel::Color(0, 60, 0, 0);   // 숫자 성공
 const uint32_t C_ERR   = Adafruit_NeoPixel::Color(60, 0, 0, 0);   // 오류 : 빨강
 const uint32_t C_SEND  = Adafruit_NeoPixel::Color(0, 0, 0, 60);   // 잠김 : 흰색
+const uint32_t C_UNIT  = Adafruit_NeoPixel::Color(30, 0, 40, 0);  // 속도 막대 : 보라
+const unsigned long UNIT_SHOW_MS = 1000;  // 가변저항을 돌린 뒤 속도 막대를 보여 주는 시간
 
 // ===================== ISR과 loop가 함께 쓰는 변수 =====================
 volatile byte sw_prev = 0xFF;            // 이전 PINB
@@ -78,7 +86,14 @@ volatile byte sw_flag = 0;               // SW2, SW3 눌림 깃발
 volatile unsigned long del_chg_ms = 0, send_chg_ms = 0;  // SW2, SW3 마지막 변화 시각
 
 // ===================== 입력 상태 =====================
-bool key_pressed = false;        // 채터링을 거른 키 상태
+const byte SRC_SWITCH = 1, SRC_LIGHT = 2;
+bool key_pressed = false;        // 키(스위치 또는 빛)가 눌린 상태
+byte key_src = 0;                // 지금 누르고 있는 입력 장치
+bool sw_down = false;            // 채터링을 거른 SW1 상태
+bool light_enabled = true;       // 조도센서 입력 사용
+bool light_down = false;         // 빛이 켜진 상태
+int  light_value = 0;            // 조도 ADC 값
+long light_base = 0;             // 주변 밝기 기준값 (x16 고정소수점)
 bool key_blocked = false;        // 재생 중에 누른 키는 무시
 unsigned long key_press_ms = 0;
 unsigned long last_release_ms = 0;
@@ -114,6 +129,10 @@ bool servo_moving = false;
 unsigned long servo_t0 = 0;
 bool beeping = false;
 unsigned long beep_t0 = 0, beep_ms = 0;
+
+// ===================== 속도 막대 =====================
+bool unit_showing = false;
+unsigned long unit_show_t0 = 0;
 
 // ===================== 링 번쩍임 =====================
 bool flashing = false;
@@ -220,9 +239,9 @@ void send_input() {
   send_packet(EVT_INPUT, d, 2 + num_len);
 }
 
-// STATUS : [상태, 단위시간 상위, 하위, 출처, 소리, 금고, 실패 수, 기호 수, 기호 비트, 숫자들...]
+// STATUS : [상태, 단위시간 상위, 하위, 출처, 소리, 빛 입력, 금고, 실패 수, 기호 수, 기호 비트, 숫자들...]
 void send_status() {
-  byte d[9 + NUM_MAX];
+  byte d[10 + NUM_MAX];
   byte state = 0;                          // 0 대기
   if (sym_count > 0) state = 1;            // 1 입력 중
   if (playing) state = 2;                  // 2 재생 중
@@ -231,12 +250,13 @@ void send_status() {
   d[2] = unit & 0xFF;
   d[3] = unit_from_pot ? 1 : 0;            // 0 PC, 1 가변저항
   d[4] = sound_on ? 1 : 0;
-  d[5] = safe_state;
-  d[6] = fail_count;
-  d[7] = sym_count;
-  d[8] = sym_bits;
-  for (byte i = 0; i < num_len; i++) d[9 + i] = num_buf[i];
-  send_packet(RSP_STATUS, d, 9 + num_len);
+  d[5] = light_enabled ? 1 : 0;
+  d[6] = safe_state;
+  d[7] = fail_count;
+  d[8] = sym_count;
+  d[9] = sym_bits;
+  for (byte i = 0; i < num_len; i++) d[10 + i] = num_buf[i];
+  send_packet(RSP_STATUS, d, 10 + num_len);
 }
 
 // EVT_SAFE : [사건, 실패 수, 원인]
@@ -263,6 +283,10 @@ void ring_show_input() {
     ring.setPixelColor(i, s ? C_DASH : C_DOT);
   }
   if (key_pressed && !key_blocked && sym_count < 5) ring.setPixelColor(sym_count, C_PRESS);
+  if (unit_showing) {                          // 8~15번 : 단위 시간 막대 (길수록 느림)
+    int n = 1 + (long)(unit - UNIT_MIN) * 7 / (UNIT_MAX - UNIT_MIN);
+    for (int i = 0; i < n; i++) ring.setPixelColor(8 + i, C_UNIT);
+  }
   ring.show();
 }
 
@@ -464,7 +488,31 @@ void add_symbol(byte s) {
   }
 }
 
-// 키 : ISR이 기록한 에지를 채터링이 가라앉은 뒤 판단
+// 키 누름 / 뗌 : SW1과 조도센서가 함께 쓴다. 한 장치가 누르는 동안 다른 장치는 무시.
+void key_press(byte src, unsigned long t) {
+  if (key_pressed) return;
+  key_pressed = true;
+  key_src = src;
+  key_press_ms = t;
+  key_blocked = playing || safe_state == SAFE_LOCKOUT;  // 재생 중, 입력 잠금 중에는 무시
+  if (!key_blocked) {
+    if (sym_count == 0) in_unit = unit;  // 새 숫자의 첫 기호 : 이때 단위 시간을 고정
+    buzzer(true);
+    ring_show_input();
+  }
+}
+
+void key_release(byte src, unsigned long t) {
+  if (!key_pressed || key_src != src) return;
+  key_pressed = false;
+  if (key_blocked) { key_blocked = false; return; }
+  buzzer(false);
+  unsigned long dur = t - key_press_ms;
+  last_release_ms = t;
+  add_symbol(dur >= 2UL * in_unit ? 1 : 0);  // 2단위 이상이면 선, 아니면 점
+}
+
+// SW1 : ISR이 기록한 에지를 채터링이 가라앉은 뒤 판단
 void key_task() {
   noInterrupts();
   bool ready = key_busy && (millis() - key_last_ms >= KEY_SETTLE);
@@ -474,22 +522,35 @@ void key_task() {
   if (!ready) return;
 
   bool down = !(PINB & SW_KEY);           // 풀업이라 누르면 LOW
-  if (down && !key_pressed) {             // 눌림
-    key_pressed = true;
-    key_press_ms = t;
-    key_blocked = playing || safe_state == SAFE_LOCKOUT;  // 재생 중, 입력 잠금 중에는 무시
-    if (!key_blocked) {
-      if (sym_count == 0) in_unit = unit;  // 새 숫자의 첫 기호 : 이때 단위 시간을 고정
-      buzzer(true);
-      ring_show_input();
+  if (down && !sw_down)      { sw_down = true;  key_press(SRC_SWITCH, t); }
+  else if (!down && sw_down) { sw_down = false; key_release(SRC_SWITCH, t); }
+}
+
+// 조도센서 : 10ms마다 읽어 빛이 켜지고 꺼지는 순간을 키처럼 쓴다
+void light_task() {
+  static unsigned long t0 = 0, report_t0 = 0;
+  unsigned long now = millis();
+  if (now - t0 < LIGHT_INTERVAL) return;
+  t0 = now;
+
+  light_value = analogRead(LDR_PIN);
+  int base = light_base / 16;
+
+  if (light_enabled) {
+    if (!light_down) {
+      light_base += (light_value - base) / 4;  // 빛이 꺼져 있을 때만 기준이 천천히 따라감 (1/64씩)
+      if (light_value > base + LIGHT_ON_DELTA) { light_down = true; key_press(SRC_LIGHT, now); }
+    } else if (light_value < base + LIGHT_OFF_DELTA) {
+      light_down = false;
+      key_release(SRC_LIGHT, now);
     }
-  } else if (!down && key_pressed) {      // 뗌
-    key_pressed = false;
-    if (key_blocked) { key_blocked = false; return; }
-    buzzer(false);
-    unsigned long dur = t - key_press_ms;
-    last_release_ms = t;
-    add_symbol(dur >= 2UL * in_unit ? 1 : 0);  // 2단위 이상이면 선, 아니면 점
+  }
+
+  if (now - report_t0 >= LIGHT_REPORT_MS) {   // 0.5초마다 PC로 조도 값 보고
+    report_t0 = now;
+    byte d[5] = {(byte)(light_value >> 8), (byte)light_value,
+                 (byte)(base >> 8), (byte)base, (byte)light_down};
+    send_packet(EVT_LIGHT, d, 5);
   }
 }
 
@@ -544,7 +605,21 @@ void pot_task() {
   pot_value = analogRead(POT_PIN);
   if (!unit_from_pot) return;
   unit = UNIT_MIN + (long)pot_value * (UNIT_MAX - UNIT_MIN) / 1023;
-  if (unit_reported < 0 || abs(unit - unit_reported) >= UNIT_REPORT_STEP) send_unit();
+  if (unit_reported < 0 || abs(unit - unit_reported) >= UNIT_REPORT_STEP) {
+    send_unit();
+    if (sym_count > 0) last_release_ms = millis();  // 돌리는 동안은 입력 시간 초과를 미룸
+    unit_showing = true;
+    unit_show_t0 = millis();
+    ring_show_input();
+  }
+}
+
+// 속도 막대를 1초 뒤 지운다
+void unit_show_task() {
+  if (unit_showing && millis() - unit_show_t0 >= UNIT_SHOW_MS) {
+    unit_showing = false;
+    ring_show_input();
+  }
 }
 
 // =============================================================
@@ -660,6 +735,22 @@ void handle_packet() {
       if (!sound_on) buzzer(false);
       break;
 
+    case SET_LIGHT:
+      if (rx_len != 1) { send_nak(rx_cmd, ERR_LEN); return; }
+      if (rx_data[0] > 1) { send_nak(rx_cmd, ERR_RANGE); return; }
+      send_ack(rx_cmd);
+      light_enabled = rx_data[0];
+      if (!light_enabled && light_down) {   // 빛으로 누르던 중이면 입력 없이 끝냄
+        light_down = false;
+        if (key_pressed && key_src == SRC_LIGHT) {
+          key_pressed = false;
+          key_blocked = false;
+          buzzer(false);
+          ring_show_input();
+        }
+      }
+      break;
+
     case CLEAR:
       if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
       send_ack(rx_cmd);
@@ -770,6 +861,9 @@ void setup() {
   unit = UNIT_MIN + (long)pot_value * (UNIT_MAX - UNIT_MIN) / 1023;
   unit_reported = unit;
 
+  light_value = analogRead(LDR_PIN);
+  light_base = (long)light_value * 16;   // 켜질 때 밝기를 처음 기준으로
+
   interrupts();
   send_status();   // 부팅 직후 1회
 }
@@ -777,9 +871,11 @@ void setup() {
 void loop() {
   rx_task();             // PC 명령
   key_task();            // SW1 모스 키
+  light_task();          // 조도센서 빛 모스 키
   sw_task();             // SW2 지우기, SW3 전송
   input_timeout_task();  // 입력 시간 초과
   pot_task();            // 가변저항 -> 단위 시간
+  unit_show_task();      // 속도 막대 지우기
   play_task();           // 모스부호 재생
   flash_task();          // 링 번쩍임 끝내기
   beep_task();           // 알림음 끄기
