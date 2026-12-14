@@ -1,0 +1,48 @@
+// =============================================================
+//  protocol.h : PC <-> UNO 패킷 규칙 (프로토콜 명세서와 같은 값)
+//
+//  패킷 : | STX(0x02) | CMD | LEN | DATA (LEN 바이트) | ETX(0x03) |
+//  통신 : 9600bps, 데이터 8비트, 홀수 패리티, 스톱비트 2 (SERIAL_8O2)
+//  2바이트 값은 상위 바이트 먼저 보낸다.
+// =============================================================
+#pragma once
+#include <Arduino.h>
+
+const byte STX = 0x02;
+const byte ETX = 0x03;
+const byte DATA_MAX = 16;      // PC -> UNO 패킷의 DATA 최대 길이
+
+// ---------- 명령 (PC -> UNO) ----------
+const byte PING       = 0x01;  // LEN 0           -> ACK
+const byte GET_STATUS = 0x02;  // LEN 0           -> STATUS
+const byte PLAY       = 0x10;  // LEN 1~16 '0'~'9' -> ACK, 모스부호 재생
+const byte STOP       = 0x11;  // LEN 0           -> ACK, 재생 중지
+const byte SET_UNIT   = 0x20;  // LEN 2 (0 = 가변저항, 50~400ms 고정) -> ACK
+const byte SET_SOUND  = 0x21;  // LEN 1 (0 끔, 1 켬) -> ACK
+const byte CLEAR      = 0x30;  // LEN 0           -> ACK, 입력 버퍼 비우기
+
+// ---------- 응답 (UNO -> PC, 명령 하나에 하나) ----------
+const byte RSP_ACK    = 0x80;  // [받은 CMD]
+const byte RSP_NAK    = 0x81;  // [받은 CMD, 오류 코드]
+const byte RSP_STATUS = 0xB0;  // [상태, 단위시간(2), 출처, 소리, 기호 수, 기호 비트, 숫자들...]
+
+// ---------- 이벤트 (UNO -> PC, 보드에서 일이 생길 때) ----------
+const byte EVT_INPUT     = 0x90;  // [기호 수, 기호 비트, 숫자들...] 입력 상태가 바뀔 때
+const byte EVT_DIGIT     = 0x91;  // [숫자 0~9, 기호 비트] 숫자 하나 해석 성공
+const byte EVT_ERROR     = 0x92;  // [원인, 기호 비트] 입력 오류
+const byte EVT_NUMBER    = 0x93;  // [숫자 ASCII ...] SW3로 확정한 숫자
+const byte EVT_PLAY_DONE = 0x94;  // [0 완료 / 1 중지]
+const byte EVT_UNIT      = 0x95;  // [단위시간(2), 가변저항 값(2)]
+
+// ---------- NAK 오류 코드 ----------
+const byte ERR_CMD   = 1;  // 알 수 없는 CMD
+const byte ERR_LEN   = 2;  // LEN이 명세와 다름
+const byte ERR_RANGE = 3;  // 값이 범위 밖
+const byte ERR_BUSY  = 4;  // 재생 중이라 실행 불가
+const byte ERR_FRAME = 5;  // ETX 없음, 패킷 도중 50ms 이상 끊김
+
+// ---------- EVT_ERROR 원인 ----------
+const byte IN_ERR_PATTERN = 1;  // 숫자 모스부호에 없는 조합
+const byte IN_ERR_TIMEOUT = 2;  // 5개를 다 넣기 전에 시간 초과
+const byte IN_ERR_FULL    = 3;  // 숫자 버퍼(16자리) 가득 참
+const byte IN_ERR_EMPTY   = 4;  // 보낼 숫자가 없는데 SW3

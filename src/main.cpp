@@ -1,0 +1,578 @@
+// =============================================================
+//  기말 프로젝트 : 모스부호 숫자 송수신기 (Morse Number Transceiver)
+//  보드 : Arduino UNO (ATmega328P, 16MHz)
+//
+//  - SW1을 짧게/길게 눌러 모스부호(점/선)를 입력하면 숫자로 해석해 PC로 보낸다.
+//  - PC가 숫자를 보내면 부저와 NeoPixel로 모스부호를 재생한다.
+//  - 가변저항으로 단위 시간(점 길이)을 조절한다.
+//
+//  사용 기법 : PCINT 인터럽트(스위치), Timer2 CTC 인터럽트(부저),
+//              ADC(가변저항), UART(PC 통신, 수신 인터럽트)
+// =============================================================
+#include <Arduino.h>
+#include <Adafruit_NeoPixel.h>
+#include "protocol.h"
+
+// ===================== 핀 =====================
+const int  LED[8]     = {2, 3, 4, 5, 6, 7, 8, 9};  // Active Low (LOW = 켜짐)
+const byte SW_KEY     = (1 << PB2);  // SW1 D10 : 모스 키
+const byte SW_DEL     = (1 << PB3);  // SW2 D11 : 지우기
+const byte SW_SEND    = (1 << PB4);  // SW3 D12 : 숫자 확정 후 PC로 전송
+const int  POT_PIN    = A1;          // 가변저항 : 단위 시간
+const int  BUZZER_PIN = A2;          // 수동 부저 (PC2)
+const int  RING_PIN   = A4;          // NeoPixel Data In
+const int  RING_N     = 16;
+
+// ===================== 시간·범위 =====================
+const unsigned long KEY_SETTLE   = 10;   // 키 채터링이 가라앉을 때까지 기다리는 시간
+const unsigned long SW_STABLE    = 30;   // SW2/SW3 : 이만큼 조용했다가 눌려야 진짜 누름
+const unsigned long RX_TIMEOUT   = 50;   // 패킷 도중 끊김 판정
+const unsigned long POT_INTERVAL = 100;  // 가변저항 읽는 간격
+const unsigned long FLASH_MS     = 300;  // 링 번쩍임 시간
+const int  UNIT_MIN = 50;                // 단위 시간 범위 (ms)
+const int  UNIT_MAX = 400;
+const int  UNIT_REPORT_STEP = 5;         // 이만큼 바뀌어야 EVT_UNIT 전송
+const byte NUM_MAX  = 16;                // 숫자 버퍼 크기
+
+// 숫자 모스부호 : 점 = 0, 선 = 1, 첫 기호가 bit4
+//                     0     1     2     3     4     5     6     7     8     9
+const byte MORSE[10] = {0x1F, 0x0F, 0x07, 0x03, 0x01, 0x00, 0x10, 0x18, 0x1C, 0x1E};
+
+// ===================== NeoPixel =====================
+Adafruit_NeoPixel ring(RING_N, RING_PIN, NEO_GRBW + NEO_KHZ800);
+const uint32_t C_DOT   = Adafruit_NeoPixel::Color(0, 40, 0, 0);   // 점 : 초록
+const uint32_t C_DASH  = Adafruit_NeoPixel::Color(0, 0, 60, 0);   // 선 : 파랑
+const uint32_t C_PRESS = Adafruit_NeoPixel::Color(40, 30, 0, 0);  // 누르는 중 : 노랑
+const uint32_t C_OK    = Adafruit_NeoPixel::Color(0, 60, 0, 0);   // 숫자 성공
+const uint32_t C_ERR   = Adafruit_NeoPixel::Color(60, 0, 0, 0);   // 오류 : 빨강
+const uint32_t C_SEND  = Adafruit_NeoPixel::Color(0, 0, 0, 60);   // 전송 : 흰색
+
+// ===================== ISR과 loop가 함께 쓰는 변수 =====================
+volatile byte sw_prev = 0xFF;            // 이전 PINB
+volatile byte key_busy = 0;              // 키 에지가 들어와 아직 처리 안 함
+volatile unsigned long key_first_ms = 0; // 이번 에지 묶음의 첫 에지 시각 (= 실제로 바뀐 시각)
+volatile unsigned long key_last_ms  = 0; // 마지막 에지 시각 (채터링 끝 판정용)
+volatile byte sw_flag = 0;               // SW2, SW3 눌림 깃발
+volatile unsigned long del_chg_ms = 0, send_chg_ms = 0;  // SW2, SW3 마지막 변화 시각
+
+// ===================== 입력 상태 =====================
+bool key_pressed = false;        // 채터링을 거른 키 상태
+bool key_blocked = false;        // 재생 중에 누른 키는 무시
+unsigned long key_press_ms = 0;
+unsigned long last_release_ms = 0;
+byte sym_bits = 0;               // 지금까지 입력한 기호 (마지막 기호가 bit0)
+byte sym_count = 0;              // 지금까지 입력한 기호 수 (0~4)
+char num_buf[NUM_MAX];           // 해석한 숫자들 (ASCII)
+byte num_len = 0;
+
+// ===================== 설정 =====================
+int  unit = 150;                 // 단위 시간 (점 길이, ms)
+bool unit_from_pot = true;       // true = 가변저항, false = PC가 정한 값
+int  pot_value = 0;
+int  unit_reported = -1;
+bool sound_on = true;
+
+// ===================== 재생 상태 =====================
+bool playing = false;
+byte play_buf[DATA_MAX];         // 재생할 숫자 (0~9)
+byte play_len = 0, play_idx = 0, play_sym = 0;
+bool play_tone = false;          // true = 소리 내는 중, false = 쉬는 중
+unsigned long play_t0 = 0, play_wait = 0;
+
+// ===================== 링 번쩍임 =====================
+bool flashing = false;
+unsigned long flash_t0 = 0;
+
+// ===================== UART 수신 FSM =====================
+byte rx_state = 0;               // 0 STX 대기, 1 CMD, 2 LEN, 3 DATA, 4 ETX 대기
+byte rx_cmd = 0, rx_len = 0, rx_idx = 0;
+byte rx_data[DATA_MAX];
+unsigned long rx_last_ms = 0;
+
+// =============================================================
+//  LED (Active Low) : led_write(~value)로 부른다
+// =============================================================
+void led_write(byte value) {
+  for (int i = 0; i < 8; i++) digitalWrite(LED[i], (value >> i) & 1);
+}
+
+// =============================================================
+//  부저 : Timer2 CTC 모드, 비교 일치마다 A2를 토글
+//  16MHz / 64 / (1 + 124) = 2000Hz 토글 -> 1000Hz 소리
+// =============================================================
+void buzzer_init() {
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+  TCCR2A = (1 << WGM21);   // CTC 모드 (TOP = OCR2A)
+  TCCR2B = 0;              // 클럭 정지 = 소리 끔
+  OCR2A  = 124;
+  TIMSK2 = (1 << OCIE2A);  // 비교 일치 인터럽트 허용
+}
+
+void buzzer(bool on) {
+  if (on && sound_on) {
+    TCNT2  = 0;
+    TCCR2B = (1 << CS22);  // Timer2 분주 64로 시작
+  } else {
+    TCCR2B = 0;            // 정지
+    TIFR2  = (1 << OCF2A); // 남아 있는 비교 일치 플래그 지움
+    PORTC &= ~(1 << PC2);  // 핀을 LOW로
+  }
+}
+
+ISR(TIMER2_COMPA_vect) {
+  PINC = (1 << PC2);       // PIN 레지스터에 1을 쓰면 출력이 토글된다 (한 번에 처리)
+}
+
+// =============================================================
+//  PCINT0 : SW1~SW3 (PB2~PB4). 누를 때와 뗄 때 모두 불린다.
+//  ISR은 시각과 깃발만 기록하고, 판단은 loop에서 한다.
+// =============================================================
+ISR(PCINT0_vect) {
+  byte now = PINB;
+  byte change = sw_prev ^ now;   // 바뀐 핀
+  byte fall = sw_prev & ~now;    // 1 -> 0 (눌린 순간)
+  sw_prev = now;
+  unsigned long t = millis();
+
+  // SW1 : 누른 시간을 재야 하므로 누름·뗌 모두 기록
+  if (change & SW_KEY) {
+    if (!key_busy) { key_first_ms = t; key_busy = 1; }
+    key_last_ms = t;
+  }
+  // SW2, SW3 : 30ms 이상 조용하다가 떨어진 것만 누름으로 인정 (뗄 때 튀는 것 무시)
+  if (change & SW_DEL) {
+    if ((fall & SW_DEL) && t - del_chg_ms >= SW_STABLE) sw_flag |= SW_DEL;
+    del_chg_ms = t;
+  }
+  if (change & SW_SEND) {
+    if ((fall & SW_SEND) && t - send_chg_ms >= SW_STABLE) sw_flag |= SW_SEND;
+    send_chg_ms = t;
+  }
+}
+
+// =============================================================
+//  패킷 송신
+// =============================================================
+void send_packet(byte cmd, const byte *data, byte len) {
+  Serial.write(STX);
+  Serial.write(cmd);
+  Serial.write(len);
+  for (byte i = 0; i < len; i++) Serial.write(data[i]);
+  Serial.write(ETX);
+}
+
+void send_ack(byte cmd) { send_packet(RSP_ACK, &cmd, 1); }
+
+void send_nak(byte cmd, byte err) {
+  byte d[2] = {cmd, err};
+  send_packet(RSP_NAK, d, 2);
+}
+
+void send_event2(byte evt, byte a, byte b) {
+  byte d[2] = {a, b};
+  send_packet(evt, d, 2);
+}
+
+// EVT_INPUT : [기호 수, 기호 비트, 숫자들...]
+void send_input() {
+  byte d[2 + NUM_MAX];
+  d[0] = sym_count;
+  d[1] = sym_bits;
+  for (byte i = 0; i < num_len; i++) d[2 + i] = num_buf[i];
+  send_packet(EVT_INPUT, d, 2 + num_len);
+}
+
+// STATUS : [상태, 단위시간 상위, 하위, 출처, 소리, 기호 수, 기호 비트, 숫자들...]
+void send_status() {
+  byte d[7 + NUM_MAX];
+  byte state = 0;                          // 0 대기
+  if (sym_count > 0) state = 1;            // 1 입력 중
+  if (playing) state = 2;                  // 2 재생 중
+  d[0] = state;
+  d[1] = unit >> 8;
+  d[2] = unit & 0xFF;
+  d[3] = unit_from_pot ? 1 : 0;            // 0 PC, 1 가변저항
+  d[4] = sound_on ? 1 : 0;
+  d[5] = sym_count;
+  d[6] = sym_bits;
+  for (byte i = 0; i < num_len; i++) d[7 + i] = num_buf[i];
+  send_packet(RSP_STATUS, d, 7 + num_len);
+}
+
+void send_unit() {
+  byte d[4] = {(byte)(unit >> 8), (byte)unit, (byte)(pot_value >> 8), (byte)pot_value};
+  send_packet(EVT_UNIT, d, 4);
+  unit_reported = unit;
+}
+
+// =============================================================
+//  NeoPixel 표시
+// =============================================================
+// 입력 중인 기호를 0번부터 표시 (점 초록, 선 파랑, 누르는 중 노랑)
+void ring_show_input() {
+  if (flashing || playing) return;
+  ring.clear();
+  for (byte i = 0; i < sym_count; i++) {
+    byte s = (sym_bits >> (sym_count - 1 - i)) & 1;
+    ring.setPixelColor(i, s ? C_DASH : C_DOT);
+  }
+  if (key_pressed && !key_blocked && sym_count < 5) ring.setPixelColor(sym_count, C_PRESS);
+  ring.show();
+}
+
+void ring_flash(uint32_t color) {
+  flashing = true;
+  flash_t0 = millis();
+  ring.fill(color);
+  ring.show();
+}
+
+void flash_task() {
+  if (flashing && millis() - flash_t0 >= FLASH_MS) {
+    flashing = false;
+    ring_show_input();
+  }
+}
+
+// =============================================================
+//  모스 입력 처리
+// =============================================================
+void show_last_digit() {
+  if (num_len > 0) led_write(~(byte)(num_buf[num_len - 1] - '0'));
+  else             led_write(~0);   // 모두 끔
+}
+
+// 기호 5개를 숫자로 해석
+void decode_symbols() {
+  byte code = sym_bits;
+  sym_bits = 0;
+  sym_count = 0;
+
+  int digit = -1;
+  for (int i = 0; i < 10; i++) {
+    if (MORSE[i] == code) { digit = i; break; }
+  }
+
+  if (digit < 0) {                       // 숫자 모스부호에 없는 조합
+    send_event2(EVT_ERROR, IN_ERR_PATTERN, code);
+    ring_flash(C_ERR);
+  } else if (num_len >= NUM_MAX) {       // 버퍼 가득 참
+    send_event2(EVT_ERROR, IN_ERR_FULL, code);
+    ring_flash(C_ERR);
+  } else {
+    num_buf[num_len++] = '0' + digit;
+    send_event2(EVT_DIGIT, digit, code);
+    show_last_digit();
+    ring_flash(C_OK);
+  }
+  send_input();
+}
+
+void add_symbol(byte s) {
+  sym_bits = (sym_bits << 1) | s;
+  sym_count++;
+  if (sym_count == 5) {
+    decode_symbols();
+  } else {
+    send_input();
+    ring_show_input();
+  }
+}
+
+// 키 : ISR이 기록한 에지를 채터링이 가라앉은 뒤 판단
+void key_task() {
+  noInterrupts();
+  bool ready = key_busy && (millis() - key_last_ms >= KEY_SETTLE);
+  unsigned long t = key_first_ms;
+  if (ready) key_busy = 0;
+  interrupts();
+  if (!ready) return;
+
+  bool down = !(PINB & SW_KEY);           // 풀업이라 누르면 LOW
+  if (down && !key_pressed) {             // 눌림
+    key_pressed = true;
+    key_press_ms = t;
+    key_blocked = playing;                // 재생 중에 누른 것은 무시
+    if (!key_blocked) {
+      buzzer(true);
+      ring_show_input();
+    }
+  } else if (!down && key_pressed) {      // 뗌
+    key_pressed = false;
+    if (key_blocked) { key_blocked = false; return; }
+    buzzer(false);
+    unsigned long dur = t - key_press_ms;
+    last_release_ms = t;
+    add_symbol(dur >= 2UL * unit ? 1 : 0);  // 2단위 이상이면 선, 아니면 점
+  }
+}
+
+// 기호를 넣다가 7단위 동안 아무것도 안 하면 취소
+void input_timeout_task() {
+  if (sym_count == 0 || key_pressed) return;
+  if (millis() - last_release_ms < 7UL * unit) return;
+  byte code = sym_bits;
+  sym_bits = 0;
+  sym_count = 0;
+  send_event2(EVT_ERROR, IN_ERR_TIMEOUT, code);
+  send_input();
+  ring_flash(C_ERR);
+}
+
+// SW2 지우기, SW3 전송
+void sw_task() {
+  noInterrupts();
+  byte f = sw_flag;
+  sw_flag = 0;
+  interrupts();
+
+  if (f & SW_DEL) {
+    if (sym_count > 0) { sym_bits = 0; sym_count = 0; }  // 입력 중인 기호 취소
+    else if (num_len > 0) num_len--;                      // 마지막 숫자 하나 지움
+    show_last_digit();
+    send_input();
+    ring_show_input();
+  }
+  if (f & SW_SEND) {
+    if (num_len == 0) {
+      send_event2(EVT_ERROR, IN_ERR_EMPTY, 0);
+      ring_flash(C_ERR);
+    } else {
+      send_packet(EVT_NUMBER, (const byte *)num_buf, num_len);
+      num_len = 0;
+      sym_bits = 0;
+      sym_count = 0;
+      led_write(~0);
+      send_input();
+      ring_flash(C_SEND);
+    }
+  }
+}
+
+// =============================================================
+//  가변저항 (ADC) : 단위 시간 50~400ms
+// =============================================================
+void pot_task() {
+  static unsigned long t0 = 0;
+  if (millis() - t0 < POT_INTERVAL) return;
+  t0 = millis();
+
+  pot_value = analogRead(POT_PIN);
+  if (!unit_from_pot) return;
+  unit = UNIT_MIN + (long)pot_value * (UNIT_MAX - UNIT_MIN) / 1023;
+  if (unit_reported < 0 || abs(unit - unit_reported) >= UNIT_REPORT_STEP) send_unit();
+}
+
+// =============================================================
+//  재생 : 점 1단위, 선 3단위, 기호 사이 1단위, 숫자 사이 3단위
+// =============================================================
+void play_begin_symbol() {
+  byte d = play_buf[play_idx];
+  byte s = (MORSE[d] >> (4 - play_sym)) & 1;
+  play_tone = true;
+  play_t0 = millis();
+  play_wait = s ? 3UL * unit : (unsigned long)unit;
+  buzzer(true);
+  led_write(~d);
+  ring.clear();
+  ring.setPixelColor(play_sym, s ? C_DASH : C_DOT);
+  ring.show();
+}
+
+void play_end(byte reason) {
+  playing = false;
+  buzzer(false);
+  send_packet(EVT_PLAY_DONE, &reason, 1);
+  show_last_digit();
+  ring_show_input();
+}
+
+void play_start(const byte *digits, byte n) {
+  for (byte i = 0; i < n; i++) play_buf[i] = digits[i] - '0';
+  play_len = n;
+  play_idx = 0;
+  play_sym = 0;
+  playing = true;
+  flashing = false;
+  if (key_pressed) key_blocked = true;     // 누르고 있던 키는 무시
+  if (sym_count > 0) {                     // 입력 중이던 기호는 취소
+    sym_bits = 0;
+    sym_count = 0;
+    send_input();
+  }
+  play_begin_symbol();
+}
+
+void play_task() {
+  if (!playing) return;
+  if (millis() - play_t0 < play_wait) return;
+
+  if (play_tone) {                          // 소리 끝 -> 쉬기
+    buzzer(false);
+    ring.clear();
+    ring.show();
+    play_tone = false;
+    play_t0 = millis();
+    play_sym++;
+    if (play_sym < 5) {
+      play_wait = unit;                     // 기호 사이
+    } else {
+      play_sym = 0;
+      play_idx++;
+      if (play_idx >= play_len) { play_end(0); return; }
+      play_wait = 3UL * unit;               // 숫자 사이
+    }
+  } else {
+    play_begin_symbol();                    // 쉬기 끝 -> 다음 기호
+  }
+}
+
+// =============================================================
+//  명령 처리 : 검사 -> 응답 -> 실행. 잘못된 명령은 NAK만 보내고 상태는 그대로.
+// =============================================================
+void handle_packet() {
+  switch (rx_cmd) {
+    case PING:
+      if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
+      send_ack(rx_cmd);
+      break;
+
+    case GET_STATUS:
+      if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
+      send_status();
+      break;
+
+    case PLAY:
+      if (rx_len < 1) { send_nak(rx_cmd, ERR_LEN); return; }
+      for (byte i = 0; i < rx_len; i++) {
+        if (rx_data[i] < '0' || rx_data[i] > '9') { send_nak(rx_cmd, ERR_RANGE); return; }
+      }
+      if (playing) { send_nak(rx_cmd, ERR_BUSY); return; }
+      send_ack(rx_cmd);
+      play_start(rx_data, rx_len);
+      break;
+
+    case STOP:
+      if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
+      send_ack(rx_cmd);
+      if (playing) play_end(1);
+      break;
+
+    case SET_UNIT: {
+      if (rx_len != 2) { send_nak(rx_cmd, ERR_LEN); return; }
+      int v = (rx_data[0] << 8) | rx_data[1];
+      if (v != 0 && (v < UNIT_MIN || v > UNIT_MAX)) { send_nak(rx_cmd, ERR_RANGE); return; }
+      send_ack(rx_cmd);
+      if (v == 0) { unit_from_pot = true; unit_reported = -1; }  // 다음 ADC 읽기에서 EVT_UNIT
+      else        { unit_from_pot = false; unit = v; }
+      break;
+    }
+
+    case SET_SOUND:
+      if (rx_len != 1) { send_nak(rx_cmd, ERR_LEN); return; }
+      if (rx_data[0] > 1) { send_nak(rx_cmd, ERR_RANGE); return; }
+      send_ack(rx_cmd);
+      sound_on = rx_data[0];
+      if (!sound_on) buzzer(false);
+      break;
+
+    case CLEAR:
+      if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
+      send_ack(rx_cmd);
+      sym_bits = 0;
+      sym_count = 0;
+      num_len = 0;
+      led_write(~0);
+      send_input();
+      ring_show_input();
+      break;
+
+    default:
+      send_nak(rx_cmd, ERR_CMD);
+      break;
+  }
+}
+
+// =============================================================
+//  UART 수신 FSM (한 바이트씩)
+// =============================================================
+void rx_task() {
+  // 패킷 도중 50ms 이상 끊기면 버리고 처음부터
+  if (rx_state != 0 && millis() - rx_last_ms > RX_TIMEOUT) {
+    send_nak(rx_cmd, ERR_FRAME);
+    rx_state = 0;
+  }
+
+  while (Serial.available() > 0) {
+    byte c = Serial.read();
+    rx_last_ms = millis();
+
+    switch (rx_state) {
+      case 0:                                   // STX 대기 (그 밖의 바이트는 무시)
+        if (c == STX) { rx_cmd = 0; rx_state = 1; }
+        break;
+      case 1:                                   // CMD
+        rx_cmd = c;
+        rx_state = 2;
+        break;
+      case 2:                                   // LEN
+        rx_len = c;
+        rx_idx = 0;
+        if (rx_len > DATA_MAX) { send_nak(rx_cmd, ERR_LEN); rx_state = 0; }
+        else rx_state = (rx_len == 0) ? 4 : 3;
+        break;
+      case 3:                                   // DATA
+        rx_data[rx_idx++] = c;
+        if (rx_idx >= rx_len) rx_state = 4;
+        break;
+      case 4:                                   // ETX 대기
+        if (c == ETX) handle_packet();
+        else send_nak(rx_cmd, ERR_FRAME);
+        rx_state = 0;
+        break;
+    }
+  }
+}
+
+// =============================================================
+void setup() {
+  // NeoPixel show()가 약 0.64ms 동안 인터럽트를 막으므로 여유 있는 9600bps 사용
+  Serial.begin(9600, SERIAL_8O2);
+
+  for (int i = 0; i < 8; i++) pinMode(LED[i], OUTPUT);
+  led_write(~0);
+
+  // 스위치 : 입력 + 내부 풀업
+  DDRB  &= ~(SW_KEY | SW_DEL | SW_SEND);
+  PORTB |=  (SW_KEY | SW_DEL | SW_SEND);
+  delay(5);
+  sw_prev = PINB;
+
+  // PCINT0 그룹 (PORTB)에서 PB2~PB4 감시
+  PCMSK0 |= (1 << PCINT2) | (1 << PCINT3) | (1 << PCINT4);
+  PCICR  |= (1 << PCIE0);
+
+  buzzer_init();
+
+  ring.begin();
+  ring.clear();
+  ring.show();
+
+  pot_value = analogRead(POT_PIN);
+  unit = UNIT_MIN + (long)pot_value * (UNIT_MAX - UNIT_MIN) / 1023;
+  unit_reported = unit;
+
+  interrupts();
+  send_status();   // 부팅 직후 1회
+}
+
+void loop() {
+  rx_task();             // PC 명령
+  key_task();            // SW1 모스 키
+  sw_task();             // SW2 지우기, SW3 전송
+  input_timeout_task();  // 입력 시간 초과
+  pot_task();            // 가변저항 -> 단위 시간
+  play_task();           // 모스부호 재생
+  flash_task();          // 링 번쩍임 끝내기
+}
