@@ -1,16 +1,22 @@
 // =============================================================
-//  기말 프로젝트 : 모스부호 숫자 송수신기 (Morse Number Transceiver)
+//  기말 프로젝트 : 모스부호 금고 (Morse Code Safe)
 //  보드 : Arduino UNO (ATmega328P, 16MHz)
 //
-//  - SW1을 짧게/길게 눌러 모스부호(점/선)를 입력하면 숫자로 해석해 PC로 보낸다.
-//  - PC가 숫자를 보내면 부저와 NeoPixel로 모스부호를 재생한다.
+//  - SW1을 짧게/길게 눌러 모스부호(점/선)로 숫자를 입력한다.
+//  - SW3을 누르면 비밀번호와 비교해 맞으면 서보가 돌아 금고가 열린다.
+//    3번 틀리면 30초 동안 입력을 잠근다.
+//  - PC는 입력 상황을 실시간으로 보고, 원격 열기/잠그기, 비밀번호 변경,
+//    숫자를 모스부호로 재생시키기를 할 수 있다.
 //  - 가변저항으로 단위 시간(점 길이)을 조절한다.
 //
 //  사용 기법 : PCINT 인터럽트(스위치), Timer2 CTC 인터럽트(부저),
-//              ADC(가변저항), UART(PC 통신, 수신 인터럽트)
+//              Timer1 PWM(서보, Servo 라이브러리), ADC(가변저항),
+//              UART(PC 통신, 수신 인터럽트), EEPROM(비밀번호 저장)
 // =============================================================
 #include <Arduino.h>
 #include <Adafruit_NeoPixel.h>
+#include <Servo.h>
+#include <EEPROM.h>
 #include "protocol.h"
 
 // ===================== 핀 =====================
@@ -22,6 +28,7 @@ const int  POT_PIN    = A1;          // 가변저항 : 단위 시간
 const int  BUZZER_PIN = A2;          // 수동 부저 (PC2)
 const int  RING_PIN   = A4;          // NeoPixel Data In
 const int  RING_N     = 16;
+const int  SERVO_PIN  = A0;          // SG90 Signal (전원은 외부 5V 어댑터)
 
 // ===================== 시간·범위 =====================
 const unsigned long KEY_SETTLE   = 10;   // 키 채터링이 가라앉을 때까지 기다리는 시간
@@ -34,6 +41,20 @@ const int  UNIT_MAX = 400;
 const int  UNIT_REPORT_STEP = 5;         // 이만큼 바뀌어야 EVT_UNIT 전송
 const byte NUM_MAX  = 16;                // 숫자 버퍼 크기
 
+// 금고
+const int  LOCK_ANGLE  = 0;              // 잠김 : 걸쇠가 문을 막는 각도
+const int  OPEN_ANGLE  = 90;             // 열림
+const unsigned long SERVO_HOLD_MS = 600; // 서보가 다 돌 시간. 그 뒤 신호를 끊어 떨림 방지
+const byte MAX_FAIL    = 3;              // 연속 실패 허용 횟수
+const unsigned long LOCKOUT_MS = 30000;  // 입력 잠금 시간
+const byte PW_MIN = 4, PW_MAX = 8;       // 비밀번호 자릿수
+const char PW_DEFAULT[] = "1234";
+
+// 부저 음 높이 (Timer2 분주 64 기준 OCR2A) : f = 250000 / (2 * (1 + OCR))
+const byte TONE_KEY  = 124;              // 1000Hz : 키 누름, 재생
+const byte TONE_HIGH = 62;               // 약 2000Hz : 열림
+const byte TONE_LOW  = 249;              // 500Hz : 틀림
+
 // 숫자 모스부호 : 점 = 0, 선 = 1, 첫 기호가 bit4
 //                     0     1     2     3     4     5     6     7     8     9
 const byte MORSE[10] = {0x1F, 0x0F, 0x07, 0x03, 0x01, 0x00, 0x10, 0x18, 0x1C, 0x1E};
@@ -45,7 +66,7 @@ const uint32_t C_DASH  = Adafruit_NeoPixel::Color(0, 0, 60, 0);   // 선 : 파�
 const uint32_t C_PRESS = Adafruit_NeoPixel::Color(40, 30, 0, 0);  // 누르는 중 : 노랑
 const uint32_t C_OK    = Adafruit_NeoPixel::Color(0, 60, 0, 0);   // 숫자 성공
 const uint32_t C_ERR   = Adafruit_NeoPixel::Color(60, 0, 0, 0);   // 오류 : 빨강
-const uint32_t C_SEND  = Adafruit_NeoPixel::Color(0, 0, 0, 60);   // 전송 : 흰색
+const uint32_t C_SEND  = Adafruit_NeoPixel::Color(0, 0, 0, 60);   // 잠김 : 흰색
 
 // ===================== ISR과 loop가 함께 쓰는 변수 =====================
 volatile byte sw_prev = 0xFF;            // 이전 PINB
@@ -79,6 +100,18 @@ byte play_len = 0, play_idx = 0, play_sym = 0;
 bool play_tone = false;          // true = 소리 내는 중, false = 쉬는 중
 unsigned long play_t0 = 0, play_wait = 0;
 
+// ===================== 금고 =====================
+Servo latch;
+byte safe_state = SAFE_CLOSED;
+byte fail_count = 0;
+unsigned long lockout_t0 = 0;
+char password[PW_MAX];
+byte pw_len = 0;
+bool servo_moving = false;
+unsigned long servo_t0 = 0;
+bool beeping = false;
+unsigned long beep_t0 = 0, beep_ms = 0;
+
 // ===================== 링 번쩍임 =====================
 bool flashing = false;
 unsigned long flash_t0 = 0;
@@ -105,12 +138,13 @@ void buzzer_init() {
   digitalWrite(BUZZER_PIN, LOW);
   TCCR2A = (1 << WGM21);   // CTC 모드 (TOP = OCR2A)
   TCCR2B = 0;              // 클럭 정지 = 소리 끔
-  OCR2A  = 124;
+  OCR2A  = TONE_KEY;
   TIMSK2 = (1 << OCIE2A);  // 비교 일치 인터럽트 허용
 }
 
-void buzzer(bool on) {
+void buzzer(bool on, byte tone = TONE_KEY) {
   if (on && sound_on) {
+    OCR2A  = tone;
     TCNT2  = 0;
     TCCR2B = (1 << CS22);  // Timer2 분주 64로 시작
   } else {
@@ -183,9 +217,9 @@ void send_input() {
   send_packet(EVT_INPUT, d, 2 + num_len);
 }
 
-// STATUS : [상태, 단위시간 상위, 하위, 출처, 소리, 기호 수, 기호 비트, 숫자들...]
+// STATUS : [상태, 단위시간 상위, 하위, 출처, 소리, 금고, 실패 수, 기호 수, 기호 비트, 숫자들...]
 void send_status() {
-  byte d[7 + NUM_MAX];
+  byte d[9 + NUM_MAX];
   byte state = 0;                          // 0 대기
   if (sym_count > 0) state = 1;            // 1 입력 중
   if (playing) state = 2;                  // 2 재생 중
@@ -194,10 +228,18 @@ void send_status() {
   d[2] = unit & 0xFF;
   d[3] = unit_from_pot ? 1 : 0;            // 0 PC, 1 가변저항
   d[4] = sound_on ? 1 : 0;
-  d[5] = sym_count;
-  d[6] = sym_bits;
-  for (byte i = 0; i < num_len; i++) d[7 + i] = num_buf[i];
-  send_packet(RSP_STATUS, d, 7 + num_len);
+  d[5] = safe_state;
+  d[6] = fail_count;
+  d[7] = sym_count;
+  d[8] = sym_bits;
+  for (byte i = 0; i < num_len; i++) d[9 + i] = num_buf[i];
+  send_packet(RSP_STATUS, d, 9 + num_len);
+}
+
+// EVT_SAFE : [사건, 실패 수, 원인]
+void send_safe(byte event, byte cause) {
+  byte d[3] = {event, fail_count, cause};
+  send_packet(EVT_SAFE, d, 3);
 }
 
 void send_unit() {
@@ -211,7 +253,7 @@ void send_unit() {
 // =============================================================
 // 입력 중인 기호를 0번부터 표시 (점 초록, 선 파랑, 누르는 중 노랑)
 void ring_show_input() {
-  if (flashing || playing) return;
+  if (flashing || playing || safe_state == SAFE_LOCKOUT) return;
   ring.clear();
   for (byte i = 0; i < sym_count; i++) {
     byte s = (sym_bits >> (sym_count - 1 - i)) & 1;
@@ -232,6 +274,143 @@ void flash_task() {
   if (flashing && millis() - flash_t0 >= FLASH_MS) {
     flashing = false;
     ring_show_input();
+  }
+}
+
+// =============================================================
+//  알림음 : 정해진 시간만 울리고 끈다 (millis, 논블로킹)
+// =============================================================
+void beep(byte tone, unsigned long ms) {
+  buzzer(true, tone);
+  beeping = true;
+  beep_t0 = millis();
+  beep_ms = ms;
+}
+
+void beep_task() {
+  if (!beeping || millis() - beep_t0 < beep_ms) return;
+  beeping = false;
+  if (!(key_pressed && !key_blocked) && !play_tone) buzzer(false);
+}
+
+// =============================================================
+//  서보 : 각도를 쓰고 600ms 뒤 신호를 끊는다
+//  (NeoPixel show()가 인터럽트를 막아 서보 펄스가 흔들리는 것을 피함)
+// =============================================================
+void servo_move(int angle) {
+  latch.write(angle);          // attach 전에 써 두면 처음부터 이 각도로 간다
+  latch.attach(SERVO_PIN);
+  servo_moving = true;
+  servo_t0 = millis();
+}
+
+void servo_task() {
+  if (servo_moving && millis() - servo_t0 >= SERVO_HOLD_MS) {
+    latch.detach();
+    servo_moving = false;
+  }
+}
+
+// =============================================================
+//  비밀번호 (EEPROM 0번 = 길이, 1~8번 = 숫자 ASCII)
+// =============================================================
+bool password_valid(const char *pw, byte len) {
+  if (len < PW_MIN || len > PW_MAX) return false;
+  for (byte i = 0; i < len; i++) if (pw[i] < '0' || pw[i] > '9') return false;
+  return true;
+}
+
+void password_save(const char *pw, byte len) {
+  pw_len = len;
+  EEPROM.update(0, len);
+  for (byte i = 0; i < len; i++) {
+    password[i] = pw[i];
+    EEPROM.update(1 + i, pw[i]);
+  }
+}
+
+void password_load() {
+  byte len = EEPROM.read(0);
+  char pw[PW_MAX];
+  if (len >= PW_MIN && len <= PW_MAX) {
+    for (byte i = 0; i < len; i++) pw[i] = EEPROM.read(1 + i);
+  }
+  if (password_valid(pw, len)) {
+    pw_len = len;
+    for (byte i = 0; i < len; i++) password[i] = pw[i];
+  } else {
+    password_save(PW_DEFAULT, sizeof(PW_DEFAULT) - 1);   // 처음 쓰는 보드 : 1234
+  }
+}
+
+// =============================================================
+//  금고
+// =============================================================
+void clear_input() {
+  sym_bits = 0;
+  sym_count = 0;
+  num_len = 0;
+  led_write(~0);
+  send_input();
+}
+
+void safe_open(byte cause) {
+  safe_state = SAFE_OPENED;
+  fail_count = 0;
+  servo_move(OPEN_ANGLE);
+  send_safe(SE_OPEN, cause);
+  ring_flash(C_OK);
+  beep(TONE_HIGH, 300);
+}
+
+void safe_close(byte cause) {
+  safe_state = SAFE_CLOSED;
+  servo_move(LOCK_ANGLE);
+  send_safe(SE_CLOSE, cause);
+  ring_flash(C_SEND);
+  beep(TONE_KEY, 150);
+}
+
+// SW3 : 입력한 숫자를 비밀번호와 비교
+void safe_try() {
+  bool ok = (num_len == pw_len);
+  for (byte i = 0; ok && i < num_len; i++) if (num_buf[i] != password[i]) ok = false;
+  clear_input();
+
+  if (ok) {
+    safe_open(BY_SWITCH);
+    return;
+  }
+  fail_count++;
+  if (fail_count >= MAX_FAIL) {           // 3번 틀림 -> 30초 입력 잠금
+    safe_state = SAFE_LOCKOUT;
+    lockout_t0 = millis();
+    flashing = false;
+    send_safe(SE_LOCKOUT, BY_SWITCH);
+  } else {
+    send_safe(SE_WRONG, BY_SWITCH);
+    ring_flash(C_ERR);
+  }
+  beep(TONE_LOW, 600);
+}
+
+// 입력 잠금 중 : 링을 빨갛게 깜빡이고 30초 뒤 풀기
+void lockout_task() {
+  if (safe_state != SAFE_LOCKOUT) return;
+  unsigned long t = millis() - lockout_t0;
+  if (t >= LOCKOUT_MS) {
+    safe_state = SAFE_CLOSED;
+    fail_count = 0;
+    send_safe(SE_UNLOCKOUT, BY_TIME);
+    ring_show_input();
+    return;
+  }
+  static bool on = false;
+  bool now_on = (t / 500) % 2 == 0;
+  if (now_on != on) {
+    on = now_on;
+    if (on) ring.fill(C_ERR); else ring.clear();
+    ring.show();
   }
 }
 
@@ -293,7 +472,7 @@ void key_task() {
   if (down && !key_pressed) {             // 눌림
     key_pressed = true;
     key_press_ms = t;
-    key_blocked = playing;                // 재생 중에 누른 것은 무시
+    key_blocked = playing || safe_state == SAFE_LOCKOUT;  // 재생 중, 입력 잠금 중에는 무시
     if (!key_blocked) {
       buzzer(true);
       ring_show_input();
@@ -326,6 +505,7 @@ void sw_task() {
   byte f = sw_flag;
   sw_flag = 0;
   interrupts();
+  if (safe_state == SAFE_LOCKOUT) return;   // 입력 잠금 중에는 무시
 
   if (f & SW_DEL) {
     if (sym_count > 0) { sym_bits = 0; sym_count = 0; }  // 입력 중인 기호 취소
@@ -335,17 +515,14 @@ void sw_task() {
     ring_show_input();
   }
   if (f & SW_SEND) {
-    if (num_len == 0) {
+    if (safe_state == SAFE_OPENED) {        // 열려 있으면 SW3 = 잠그기
+      clear_input();
+      safe_close(BY_SWITCH);
+    } else if (num_len == 0) {
       send_event2(EVT_ERROR, IN_ERR_EMPTY, 0);
       ring_flash(C_ERR);
     } else {
-      send_packet(EVT_NUMBER, (const byte *)num_buf, num_len);
-      num_len = 0;
-      sym_bits = 0;
-      sym_count = 0;
-      led_write(~0);
-      send_input();
-      ring_flash(C_SEND);
+      safe_try();                           // 비밀번호 확인
     }
   }
 }
@@ -488,6 +665,28 @@ void handle_packet() {
       ring_show_input();
       break;
 
+    case SAFE_OPEN:
+      if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
+      send_ack(rx_cmd);
+      safe_open(BY_PC);                     // 입력 잠금 중이어도 관리자(PC)는 열 수 있음
+      break;
+
+    case SAFE_LOCK:
+      if (rx_len != 0) { send_nak(rx_cmd, ERR_LEN); return; }
+      send_ack(rx_cmd);
+      fail_count = 0;
+      safe_close(BY_PC);
+      ring_show_input();
+      break;
+
+    case SET_PASSWORD:
+      if (rx_len < PW_MIN || rx_len > PW_MAX) { send_nak(rx_cmd, ERR_LEN); return; }
+      if (!password_valid((const char *)rx_data, rx_len)) { send_nak(rx_cmd, ERR_RANGE); return; }
+      send_ack(rx_cmd);
+      password_save((const char *)rx_data, rx_len);
+      send_safe(SE_PASSWORD, BY_PC);
+      break;
+
     default:
       send_nak(rx_cmd, ERR_CMD);
       break;
@@ -554,6 +753,8 @@ void setup() {
   PCICR  |= (1 << PCIE0);
 
   buzzer_init();
+  password_load();
+  servo_move(LOCK_ANGLE);   // 켜지면 잠김 위치로
 
   ring.begin();
   ring.clear();
@@ -575,4 +776,7 @@ void loop() {
   pot_task();            // 가변저항 -> 단위 시간
   play_task();           // 모스부호 재생
   flash_task();          // 링 번쩍임 끝내기
+  beep_task();           // 알림음 끄기
+  servo_task();          // 서보 신호 끊기
+  lockout_task();        // 입력 잠금 깜빡임, 30초 뒤 풀기
 }

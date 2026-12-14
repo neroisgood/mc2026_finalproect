@@ -20,17 +20,20 @@ const byte STOP       = 0x11;  // LEN 0           -> ACK, 재생 중지
 const byte SET_UNIT   = 0x20;  // LEN 2 (0 = 가변저항, 50~400ms 고정) -> ACK
 const byte SET_SOUND  = 0x21;  // LEN 1 (0 끔, 1 켬) -> ACK
 const byte CLEAR      = 0x30;  // LEN 0           -> ACK, 입력 버퍼 비우기
+const byte SAFE_OPEN    = 0x40;  // LEN 0         -> ACK, 금고 열기 (원격)
+const byte SAFE_LOCK    = 0x41;  // LEN 0         -> ACK, 금고 잠그기
+const byte SET_PASSWORD = 0x42;  // LEN 4~8 '0'~'9' -> ACK, 비밀번호 변경 (EEPROM 저장)
 
 // ---------- 응답 (UNO -> PC, 명령 하나에 하나) ----------
 const byte RSP_ACK    = 0x80;  // [받은 CMD]
 const byte RSP_NAK    = 0x81;  // [받은 CMD, 오류 코드]
-const byte RSP_STATUS = 0xB0;  // [상태, 단위시간(2), 출처, 소리, 기호 수, 기호 비트, 숫자들...]
+const byte RSP_STATUS = 0xB0;  // [상태, 단위시간(2), 출처, 소리, 금고, 실패 수, 기호 수, 기호 비트, 숫자들...]
 
 // ---------- 이벤트 (UNO -> PC, 보드에서 일이 생길 때) ----------
 const byte EVT_INPUT     = 0x90;  // [기호 수, 기호 비트, 숫자들...] 입력 상태가 바뀔 때
 const byte EVT_DIGIT     = 0x91;  // [숫자 0~9, 기호 비트] 숫자 하나 해석 성공
 const byte EVT_ERROR     = 0x92;  // [원인, 기호 비트] 입력 오류
-const byte EVT_NUMBER    = 0x93;  // [숫자 ASCII ...] SW3로 확정한 숫자
+const byte EVT_SAFE      = 0x93;  // [사건, 실패 수, 원인] 금고 상태 변화
 const byte EVT_PLAY_DONE = 0x94;  // [0 완료 / 1 중지]
 const byte EVT_UNIT      = 0x95;  // [단위시간(2), 가변저항 값(2)]
 
@@ -46,3 +49,21 @@ const byte IN_ERR_PATTERN = 1;  // 숫자 모스부호에 없는 조합
 const byte IN_ERR_TIMEOUT = 2;  // 5개를 다 넣기 전에 시간 초과
 const byte IN_ERR_FULL    = 3;  // 숫자 버퍼(16자리) 가득 참
 const byte IN_ERR_EMPTY   = 4;  // 보낼 숫자가 없는데 SW3
+
+// ---------- 금고 상태 (STATUS) ----------
+const byte SAFE_CLOSED  = 0;   // 닫힘
+const byte SAFE_OPENED  = 1;   // 열림
+const byte SAFE_LOCKOUT = 2;   // 3회 실패로 입력 잠금 중
+
+// ---------- EVT_SAFE 사건 ----------
+const byte SE_OPEN      = 1;   // 열림
+const byte SE_CLOSE     = 2;   // 닫힘
+const byte SE_WRONG     = 3;   // 비밀번호 틀림
+const byte SE_LOCKOUT   = 4;   // 3회 실패 -> 30초 입력 잠금
+const byte SE_UNLOCKOUT = 5;   // 입력 잠금 끝
+const byte SE_PASSWORD  = 6;   // 비밀번호 변경
+
+// ---------- EVT_SAFE 원인 ----------
+const byte BY_SWITCH = 0;
+const byte BY_PC     = 1;
+const byte BY_TIME   = 2;

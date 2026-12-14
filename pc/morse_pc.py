@@ -1,6 +1,7 @@
 """
-모스부호 숫자 송수신기 - PC 프로그램
-  - 보드에서 입력한 모스부호/숫자를 실시간으로 표시
+모스부호 금고 - PC 프로그램 (관리자 콘솔)
+  - 보드에서 입력한 모스부호/숫자와 금고 상태를 실시간으로 표시
+  - 원격 열기/잠그기, 비밀번호 변경
   - 숫자를 보내 보드에서 모스부호로 재생
   - 단위 시간, 소리, 버퍼 지우기, 상태 조회
   - 직접 HEX 패킷을 보내 오류 처리 시험
@@ -23,20 +24,26 @@ STX, ETX = 0x02, 0x03
 # ---------- 명령 (PC -> UNO) ----------
 PING, GET_STATUS, PLAY, STOP = 0x01, 0x02, 0x10, 0x11
 SET_UNIT, SET_SOUND, CLEAR = 0x20, 0x21, 0x30
+SAFE_OPEN, SAFE_LOCK, SET_PASSWORD = 0x40, 0x41, 0x42
 # ---------- 응답 / 이벤트 (UNO -> PC) ----------
 RSP_ACK, RSP_NAK, RSP_STATUS = 0x80, 0x81, 0xB0
 EVT_INPUT, EVT_DIGIT, EVT_ERROR = 0x90, 0x91, 0x92
-EVT_NUMBER, EVT_PLAY_DONE, EVT_UNIT = 0x93, 0x94, 0x95
+EVT_SAFE, EVT_PLAY_DONE, EVT_UNIT = 0x93, 0x94, 0x95
 
 CMD_NAME = {
     PING: "PING", GET_STATUS: "GET_STATUS", PLAY: "PLAY", STOP: "STOP",
     SET_UNIT: "SET_UNIT", SET_SOUND: "SET_SOUND", CLEAR: "CLEAR",
+    SAFE_OPEN: "SAFE_OPEN", SAFE_LOCK: "SAFE_LOCK", SET_PASSWORD: "SET_PASSWORD",
     RSP_ACK: "ACK", RSP_NAK: "NAK", RSP_STATUS: "STATUS",
     EVT_INPUT: "EVT_INPUT", EVT_DIGIT: "EVT_DIGIT", EVT_ERROR: "EVT_ERROR",
-    EVT_NUMBER: "EVT_NUMBER", EVT_PLAY_DONE: "EVT_PLAY_DONE", EVT_UNIT: "EVT_UNIT",
+    EVT_SAFE: "EVT_SAFE", EVT_PLAY_DONE: "EVT_PLAY_DONE", EVT_UNIT: "EVT_UNIT",
 }
 NAK_REASON = {1: "알 수 없는 CMD", 2: "LEN 오류", 3: "값 범위 밖", 4: "재생 중", 5: "프레임 오류"}
-IN_ERR = {1: "숫자에 없는 부호", 2: "입력 시간 초과", 3: "버퍼 가득 참", 4: "보낼 숫자 없음"}
+IN_ERR = {1: "숫자에 없는 부호", 2: "입력 시간 초과", 3: "버퍼 가득 참", 4: "입력한 숫자 없음"}
+SAFE_STATE = {0: ("닫힘", "#1f4e79"), 1: ("열림", "#1e8449"), 2: ("입력 잠금 (30초)", "#c0392b")}
+SAFE_EVENT = {1: "금고 열림", 2: "금고 닫힘", 3: "비밀번호 틀림", 4: "3회 실패 → 30초 입력 잠금",
+              5: "입력 잠금 해제", 6: "비밀번호 변경됨"}
+BY = {0: "스위치", 1: "PC", 2: "시간"}
 STATE_NAME = {0: "대기", 1: "입력 중", 2: "재생 중"}
 
 # 숫자 모스부호 (점 = 0, 선 = 1, 첫 기호가 bit4)
@@ -111,8 +118,8 @@ class App:
         self.running = False
         self.rxq = queue.Queue()
         self.pending = None            # (cmd, 보낸 시각)
-        root.title("모스부호 숫자 송수신기")
-        root.geometry("900x640")
+        root.title("모스부호 금고 - 관리자 콘솔")
+        root.geometry("960x720")
         self.build_ui()
         self.refresh_ports()
         self.root.after(30, self.poll)
@@ -137,11 +144,19 @@ class App:
         left = ttk.LabelFrame(body, text="보드 입력 (UNO → PC)", padding=8)
         left.pack(side="left", fill="both", expand=True)
 
+        safe = ttk.Frame(left)
+        safe.pack(fill="x", pady=(0, 8))
+        ttk.Label(safe, text="금고").pack(side="left")
+        self.safe_lbl = tk.Label(safe, text="-", font=("Helvetica", 26, "bold"), fg="gray")
+        self.safe_lbl.pack(side="left", padx=10)
+        self.fail_lbl = ttk.Label(safe, text="실패 0/3")
+        self.fail_lbl.pack(side="left")
+
         ttk.Label(left, text="입력 중인 기호").pack(anchor="w")
         self.sym_lbl = tk.Label(left, text="_ _ _ _ _", font=("Courier", 32, "bold"))
         self.sym_lbl.pack(anchor="w")
 
-        ttk.Label(left, text="입력한 숫자 (SW3로 전송)").pack(anchor="w", pady=(8, 0))
+        ttk.Label(left, text="입력한 숫자 (SW3 = 비밀번호 확인)").pack(anchor="w", pady=(8, 0))
         self.buf_lbl = tk.Label(left, text="", font=("Courier", 24), fg="navy")
         self.buf_lbl.pack(anchor="w")
 
@@ -156,15 +171,28 @@ class App:
         self.pot_bar = ttk.Progressbar(info, maximum=1023, length=200)
         self.pot_bar.grid(row=2, column=1, padx=6)
 
-        ttk.Label(left, text="받은 숫자").pack(anchor="w")
-        self.num_list = tk.Listbox(left, height=8, font=("Courier", 14))
+        ttk.Label(left, text="금고 기록").pack(anchor="w")
+        self.num_list = tk.Listbox(left, height=8, font=("Helvetica", 13))
         self.num_list.pack(fill="both", expand=True)
 
         # ---- 오른쪽 : 명령 ----
         right = ttk.LabelFrame(body, text="명령 (PC → UNO)", padding=8)
         right.pack(side="left", fill="y", padx=(8, 0))
 
-        ttk.Label(right, text="모스부호로 재생할 숫자 (1~16자리)").pack(anchor="w")
+        ttk.Label(right, text="금고 (원격)").pack(anchor="w")
+        row = ttk.Frame(right)
+        row.pack(fill="x")
+        ttk.Button(row, text="열기", command=lambda: self.send(SAFE_OPEN)).pack(side="left")
+        ttk.Button(row, text="잠그기", command=lambda: self.send(SAFE_LOCK)).pack(side="left", padx=2)
+
+        ttk.Label(right, text="새 비밀번호 (숫자 4~8자리)").pack(anchor="w", pady=(10, 0))
+        row = ttk.Frame(right)
+        row.pack(fill="x")
+        self.pw_ent = ttk.Entry(row, width=12, show="*")
+        self.pw_ent.pack(side="left")
+        ttk.Button(row, text="변경", command=self.cmd_password).pack(side="left", padx=2)
+
+        ttk.Label(right, text="모스부호로 재생할 숫자 (1~16자리)").pack(anchor="w", pady=(10, 0))
         row = ttk.Frame(right)
         row.pack(fill="x")
         self.play_ent = ttk.Entry(row, width=18)
@@ -201,7 +229,7 @@ class App:
 
         table = "숫자 모스부호\n" + "\n".join(
             f"  {d} : {symbols_text(MORSE[d], 5)}" for d in [1, 2, 3, 4, 5, 6, 7, 8, 9, 0])
-        table += "\n\n점 : 짧게 (2단위 미만)\n선 : 길게 (2단위 이상)\nSW2 지우기, SW3 전송"
+        table += "\n\n점 : 짧게 (2단위 미만)\n선 : 길게 (2단위 이상)\nSW2 지우기\nSW3 비밀번호 확인 / 열렸으면 잠그기"
         ttk.Label(right, text=table, font=("Courier", 12), justify="left").pack(anchor="w", pady=(10, 0))
 
         # ---- 아래 : 로그 ----
@@ -293,6 +321,20 @@ class App:
             return
         self.send(PLAY, s.encode())
 
+    def cmd_password(self):
+        s = self.pw_ent.get().strip()
+        if not (4 <= len(s) <= 8 and s.isdigit()):
+            messagebox.showwarning("입력", "비밀번호는 숫자 4~8자리입니다.")
+            return
+        if messagebox.askyesno("비밀번호 변경", f"비밀번호를 {len(s)}자리 새 값으로 바꿀까요?"):
+            self.send(SET_PASSWORD, s.encode())
+            self.pw_ent.delete(0, "end")
+
+    def show_safe(self, state, fails):
+        text, color = SAFE_STATE.get(state, (str(state), "gray"))
+        self.safe_lbl.config(text=text, fg=color)
+        self.fail_lbl.config(text=f"실패 {fails}/3")
+
     def cmd_unit(self):
         try:
             v = int(self.unit_ent.get())
@@ -354,27 +396,35 @@ class App:
         elif cmd == RSP_NAK and len(d) == 2:
             self.write_log(f"RX NAK        {CMD_NAME.get(d[0], hex(d[0]))}: "
                            f"{NAK_REASON.get(d[1], d[1])}   [{raw}]", "err")
-        elif cmd == RSP_STATUS and len(d) >= 7:
+        elif cmd == RSP_STATUS and len(d) >= 9:
             unit = (d[1] << 8) | d[2]
             src = "가변저항" if d[3] else "PC"
             self.state_lbl.config(text=f"상태: {STATE_NAME.get(d[0], d[0])}   "
                                        f"소리: {'켬' if d[4] else '끔'}")
             self.unit_lbl.config(text=f"단위 시간: {unit} ms ({src})")
             self.sound_var.set(d[4])
-            self.show_input(d[5], d[6], d[7:].decode(errors="replace"))
+            self.show_safe(d[5], d[6])
+            self.show_input(d[7], d[8], d[9:].decode(errors="replace"))
             self.conn_lbl.config(text=f"{self.port_cb.get()} 연결됨", foreground="green")
             self.write_log(f"RX STATUS     {STATE_NAME.get(d[0], d[0])}, 단위 {unit}ms({src}), "
-                           f"기호 {d[5]}개, 숫자 '{d[7:].decode(errors='replace')}'   [{raw}]")
+                           f"금고 {SAFE_STATE.get(d[5], ('?',))[0]}, 실패 {d[6]}, "
+                           f"숫자 '{d[9:].decode(errors='replace')}'   [{raw}]")
         elif cmd == EVT_INPUT and len(d) >= 2:
             self.show_input(d[0], d[1], d[2:].decode(errors="replace"))
         elif cmd == EVT_DIGIT and len(d) == 2:
             self.write_log(f"RX 숫자 {d[0]} 입력  ({symbols_text(d[1], 5)})   [{raw}]", "evt")
         elif cmd == EVT_ERROR and len(d) == 2:
             self.write_log(f"RX 입력 오류: {IN_ERR.get(d[0], d[0])}   [{raw}]", "err")
-        elif cmd == EVT_NUMBER and 1 <= len(d) <= 16:
-            num = d.decode(errors="replace")
-            self.num_list.insert(0, f"{time.strftime('%H:%M:%S')}   {num}")
-            self.write_log(f"RX 숫자 전송받음: {num}   [{raw}]", "evt")
+        elif cmd == EVT_SAFE and len(d) == 3:
+            ev, fails, by = d
+            msg = f"{SAFE_EVENT.get(ev, ev)} ({BY.get(by, by)})"
+            if ev in (3, 4):
+                msg += f"  실패 {fails}/3"
+            state = {1: 1, 2: 0, 3: 0, 4: 2, 5: 0}.get(ev)
+            if state is not None:
+                self.show_safe(state, fails)
+            self.num_list.insert(0, f"{time.strftime('%H:%M:%S')}   {msg}")
+            self.write_log(f"RX {msg}   [{raw}]", "err" if ev in (3, 4) else "evt")
         elif cmd == EVT_PLAY_DONE and len(d) == 1:
             self.state_lbl.config(text="상태: 대기")
             self.write_log(f"RX 재생 {'완료' if d[0] == 0 else '중지'}   [{raw}]", "evt")
